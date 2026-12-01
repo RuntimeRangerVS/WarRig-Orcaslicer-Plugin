@@ -148,7 +148,7 @@ Only addresses on your home network (or Tailscale) are accepted.
 
 ## Install
 
-1. Download [WarRig_OrcaPlugin.zip](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/raw/main/WarRig_OrcaPlugin.zip)
+1. Download [WarRig_OrcaPlugin.zip](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/raw/main/download/WarRig_OrcaPlugin.zip)
    (or `WarRig/warrig.py` from this repository).
 2. Close OrcaSlicer.
 3. Unzip it so the `WarRig` folder (with `warrig.py`) is in `%APPDATA%\OrcaSlicer\orca_plugins\`. Updating: replace
