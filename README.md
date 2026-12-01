@@ -24,6 +24,8 @@ OrcaSlicer is changed on the printer screen and in WarRig Companion too, and the
 makes it.
 
 **WarRig is unofficial. It is not made, endorsed or supported by QIDI or by the OrcaSlicer team.**
+Use it at your own risk - the developer takes no responsibility for damage to your printer or anything else (see
+[Disclaimer](#disclaimer)).
 
 ---
 
@@ -214,4 +216,10 @@ licence with its source. See [LICENSE](LICENSE).
 ## Disclaimer
 
 WarRig for OrcaSlicer is an unofficial plugin. It is not made, endorsed or supported by QIDI or by the OrcaSlicer
-team. QIDI and OrcaSlicer are the names of their owners. Use it at your own risk.
+team. QIDI and OrcaSlicer are the names of their owners.
+
+**Use it at your own risk.** The plugin is provided "as is", without warranty of any kind. The developer takes no
+responsibility for any damage to your printer, its parts, the build plate, filament, prints, your computer or anything
+else, or for failed prints, lost data or any other loss, however it happens. It changes how your printer starts and runs
+prints - check your settings before printing and don't leave a print unattended. Using it may affect your warranty
+with QIDI.
