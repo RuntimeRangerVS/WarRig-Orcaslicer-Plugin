@@ -5,7 +5,7 @@
 # name = "WarRig"
 # description = "WarRig Firmware Mod for the QIDI Q2: the printer's WarRig options in a WarRig tab, a WarRig panel in Prepare, with the prime line and this print's choices written into the G-code when you slice, and a read-back of what the printer used."
 # author = "RuntimeRangerVS"
-# version = "1.2.2"
+# version = "1.2.3"
 # ///
 """WarRig for OrcaSlicer.
 
@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PLUGIN_VERSION = "1.2.2"
+PLUGIN_VERSION = "1.2.3"
 LINK_APIS = (1, 2)               # WarRig Link contract versions this plugin knows
 CLIENT_NAME = "slicer"
 
@@ -41,6 +41,9 @@ VARS = {
     "warrig_preheat":     {"default": 0, "values": (0, 1), "macros": 25},
     "warrig_fast":        {"default": 0, "values": (0, 1)},
     "warrig_skip_wipe":   {"default": 0, "values": (0, 1), "macros": 28},
+    "warrig_ztilt_mode":  {"default": 0, "values": (0, 1), "macros": 36},     # 1 = Z tilt before the nozzle clean
+    "warrig_start_mode":  {"default": 0, "values": (0, 1, 2, 3), "macros": 36},  # screen's Start mode (0 Stock .. 3 Custom)
+    "warrig_soft_cap":    {"default": 0, "values": (0, 50, 70), "macros": 38},   # % print speed, soft filament from EXT
     "warrig_chamber_pre": {"default": 0, "values": (0, 45, 50, 55, 60)},
     "warrig_after":       {"default": 2, "values": (1, 2), "macros": 23},
     "warrig_runout":      {"default": 1, "values": (0, 1)},
@@ -53,6 +56,9 @@ VARS = {
     "warrig_pz_textured": {"default": 0.0, "range": (-0.5, 0.5)},
 }
 READ_ONLY_VARS = ("warrig_skew_xy",)
+# the switches a screen Start mode (Stock / Quick / Fastest) sets - changing one makes it Custom
+START_VARS = ("warrig_skip_mesh", "warrig_smart_mesh", "warrig_fastprobe", "warrig_skip_ztilt", "warrig_ztilt_mode",
+              "warrig_keep_load", "warrig_fast", "warrig_skip_wipe")
 
 # warrig.settings conf keys the plugin may change (all integers).
 CONF = {
@@ -463,6 +469,9 @@ class WarRig:
                 lines.append("SAVE_VARIABLE VARIABLE=warrig_smart_mesh VALUE=0")
             if name == "warrig_smart_mesh" and v == 1 and _num(self.vars.get("warrig_skip_mesh")) == 1:
                 lines.append("SAVE_VARIABLE VARIABLE=warrig_skip_mesh VALUE=0")
+            # a start switch changed here = the Custom start mode on the screen (print macros 36+)
+            if name in START_VARS and (not self.macros or self.macros >= 36) and _num(self.vars.get("warrig_start_mode")) != 3:
+                lines.append("SAVE_VARIABLE VARIABLE=warrig_start_mode VALUE=3")
         self.mr.gcode("\n".join(lines))
         # the person made their own choice: the screen's one-time "back to stock" must not undo it
         try:
@@ -480,9 +489,10 @@ class WarRig:
         a = ["SAVE_VARIABLE VARIABLE=%s VALUE=%d" % (k, VARS[k]["default"])
              for k in ("warrig_skip_mesh", "warrig_smart_mesh", "warrig_fastprobe", "warrig_skip_ztilt",
                        "warrig_keep_load", "warrig_preheat", "warrig_fast", "warrig_chamber_pre",
-                       "warrig_after", "warrig_runout", "warrig_skip_wipe")]
-        self.mr.gcode("\n".join(a[:6]))
-        self.mr.gcode("\n".join(a[6:]))
+                       "warrig_after", "warrig_runout", "warrig_skip_wipe", "warrig_ztilt_mode", "warrig_start_mode",
+                       "warrig_soft_cap")]
+        self.mr.gcode("\n".join(a[:7]))
+        self.mr.gcode("\n".join(a[7:]))
         if _num(self.vars.get("warrig_quiet")) == 1:
             self.mr.gcode("WARRIG_QUIET ON=0")
         return True
@@ -923,8 +933,8 @@ function head(t,s){return '<div class="title"><h1 class="h">'+t+'</h1><span clas
 function temp(l,a){if(!a)return '<div class="box"><div class="lab" style="margin:0">'+l+'</div><div class="big">–</div></div>';return '<div class="box"><div class="lab" style="margin:0">'+l+'</div><div class="big">'+a[0]+'°<small> / '+(a[1]||'off')+(a[1]?'°':'')+'</small></div></div>';}
 function mins(v){v=Number(v||0);var h=Math.floor(v/60),m=v%60;return (h<10?'0':'')+h+':'+(m<10?'0':'')+m;}
 function dur(s){s=Number(s||0);var h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?h+' h '+m+' min':m+' min';}
-var VARNAMES={warrig_fastprobe:['Bed mesh',{0:'KAMP',1:'Adaptive',2:'Whole bed'}],warrig_skip_mesh:['Skip bed mesh'],warrig_smart_mesh:['Smart bed mesh'],warrig_skip_ztilt:['Skip Z tilt'],warrig_keep_load:['Keep loaded'],warrig_preheat:['Preheat early'],warrig_fast:['Speed-ups'],warrig_skip_wipe:['Skip nozzle wipe'],warrig_chamber_pre:['Chamber pre-heat'],warrig_after:['After the print',{1:'Leave in the head',2:'Back to the tube'}],warrig_runout:['Runout sensor',{0:'Off',1:'On'}],warrig_quiet:['Quiet mode'],warrig_fwretract:['Firmware retraction'],warrig_skew_on:['Skew correction'],warrig_plate_pick:['Build plate',{auto:'Auto',smooth:'Smooth',cool:'Cool',textured:'Textured'}]};
-var DEF={warrig_fastprobe:0,warrig_skip_mesh:0,warrig_smart_mesh:0,warrig_skip_ztilt:0,warrig_keep_load:0,warrig_preheat:0,warrig_fast:0,warrig_skip_wipe:0,warrig_chamber_pre:0,warrig_after:2,warrig_runout:1,warrig_quiet:0,warrig_fwretract:0,warrig_skew_on:0,warrig_plate_pick:'auto'};
+var VARNAMES={warrig_fastprobe:['Bed mesh',{0:'KAMP',1:'Adaptive',2:'Whole bed'}],warrig_skip_mesh:['Skip bed mesh'],warrig_smart_mesh:['Smart bed mesh'],warrig_skip_ztilt:['Skip Z tilt'],warrig_keep_load:['Keep loaded'],warrig_preheat:['Preheat early'],warrig_fast:['Speed-ups'],warrig_skip_wipe:['Skip nozzle wipe'],warrig_ztilt_mode:['Z tilt before the nozzle clean'],warrig_soft_cap:['Soft filament speed',{50:'50%',70:'70%'}],warrig_chamber_pre:['Chamber pre-heat'],warrig_after:['After the print',{1:'Leave in the head',2:'Back to the tube'}],warrig_runout:['Runout sensor',{0:'Off',1:'On'}],warrig_quiet:['Quiet mode'],warrig_fwretract:['Firmware retraction'],warrig_skew_on:['Skew correction'],warrig_plate_pick:['Build plate',{auto:'Auto',smooth:'Smooth',cool:'Cool',textured:'Textured'}]};
+var DEF={warrig_fastprobe:0,warrig_skip_mesh:0,warrig_smart_mesh:0,warrig_skip_ztilt:0,warrig_keep_load:0,warrig_preheat:0,warrig_fast:0,warrig_skip_wipe:0,warrig_ztilt_mode:0,warrig_soft_cap:0,warrig_chamber_pre:0,warrig_after:2,warrig_runout:1,warrig_quiet:0,warrig_fwretract:0,warrig_skew_on:0,warrig_plate_pick:'auto'};
 
 // ---------------------------------------------------------------- pages
 function pOverview(){
@@ -940,7 +950,7 @@ function pOverview(){
  var on=[];for(var k in VARNAMES){var v=V(k);if(v===undefined)continue;if(String(v)!==String(DEF[k])){var n=VARNAMES[k];on.push([n[0],n[1]?(n[1][v]||v):(k==='warrig_chamber_pre'?v+'°':'On')]);}}
  h+='<div class="box"><div class="h" style="font-size:18px;margin-bottom:6px">Changed on the printer</div>'+(on.length?on.map(function(x){return '<div class="kv"><span style="color:#C9CED6">'+esc(x[0])+'</span><b>'+esc(x[1])+'</b></div>';}).join(''):'<div class="sub">Nothing. The printer prints like stock.</div>')+'<button class="btn p" style="width:100%;margin-top:10px" data-go="start">Edit printer options</button></div>';
  var cl=p.clients||{},app=cl.app&&(Date.now()/1000-cl.app.t)<150;
- h+='<div class="box"><div class="lab" style="margin:0 0 4px">Versions</div><div class="kv"><span>WarRig</span><b>'+esc((i.version||'')+' · BUILD '+(i.build||'?'))+'</b></div><div class="kv"><span>Print macros</span><b>V1 (rev '+esc(p.macros||'?')+')</b></div><div class="kv"><span>Printer firmware</span><b>'+esc(i.fw||'?')+'</b></div><div class="kv"><span>Companion</span><b>'+(app?'online':'not open')+'</b></div></div>';
+ h+='<div class="box"><div class="lab" style="margin:0 0 4px">Versions</div><div class="kv"><span>WarRig</span><b>'+esc(i.version||'?')+'</b></div><div class="kv"><span>Print macros</span><b>V1 (rev '+esc(p.macros||'?')+')</b></div><div class="kv"><span>Printer firmware</span><b>'+esc(i.fw||'?')+'</b></div><div class="kv"><span>Companion</span><b>'+(app?'online':'not open')+'</b></div></div>';
  h+='<div class="box"><div class="lab" style="margin:0 0 6px">This print</div><div class="sub" style="margin-bottom:8px">Prime line, mesh, Z tilt, reload, after the print and colour-to-slot for the next print are picked in the WarRig panel in Prepare. They are written into the G-code when you slice.</div><button class="btn" style="width:100%" data-act="open_panel">Open the WarRig panel</button></div>';
  h+='</div></div>';return h;}
 function boxChips(){var b=P().box||{};var sl=(b.slots||[]).filter(function(s){return s.slot<16;});
@@ -965,13 +975,18 @@ function lastNotice(){var lp=S.plugin.last_print||{},h='';
  if(lr.id&&lr.map&&Object.keys(lr.map).length){var mine=a.id===lr.id;
   h+='<div class="box"><div class="lab" style="margin:0 0 6px">Colour-to-slot</div>'+(mine?(a.result==='applied'?'<span class="pill ok">Applied</span>':'<span class="pill bad">Refused: '+esc(a.reason||'')+'</span>'):'<span class="pill warn">Waiting for the printer</span>')+'</div>';}
  return h;}
+var MODES=['Stock','Quick','Fastest','Custom'];
 function pStart(){var d=busy(),h=head('Print start','Printer defaults for every print. Off = like stock.');
- h+='<div class="cols"><div class="colm"><div class="lab">Bed &amp; levelling</div><div class="card">';
+ var sm=Number(V('warrig_start_mode')||0);
+ h+='<div class="cols"><div class="colm"><div class="lab">Start mode</div><div class="card">';
+ h+=row('Start mode on the printer','Stock, Quick and Fastest are picked on the printer screen (Settings &gt; Print options), because Quick and Fastest can restart Klipper. Changing a switch below makes it Custom.','<b>'+esc(MODES[sm]||'Stock')+'</b>','');
+ h+='</div><div class="lab">Bed &amp; levelling</div><div class="card">';
  h+=row('Build plate','Auto uses the plate picked in Orca. Any other choice wins over the file.',segVar('warrig_plate_pick',[['auto','Auto'],['smooth','Smooth'],['textured','Textured'],['cool','Cool']]));
  h+=row('Bed mesh','KAMP probes the print area like stock. Adaptive is quicker. Whole bed probes everything.',segVar('warrig_fastprobe',[[0,'KAMP'],[1,'Adaptive'],[2,'Whole bed']]));
  h+=row('Skip bed mesh','Loads the saved mesh instead of probing',swVar('warrig_skip_mesh'));
  h+=row('Smart bed mesh','Reuses the last mesh while nothing changed: same plate, bed within 5 °C, print inside it, at most 10 prints',swVar('warrig_smart_mesh'));
  h+=row('Skip Z tilt','No gantry levelling at print start',swVar('warrig_skip_ztilt'));
+ h+=row('Z tilt before the nozzle clean','One Z homing less at print start (print macros revision 36)',swVar('warrig_ztilt_mode',Number(V('warrig_skip_ztilt'))===1));
  h+=row('Skew correction',V('warrig_skew_measured')?'Loads the measured skew at every print start':'Measure it first on the printer: Toolbox > Tuning > Skew correction',swVar('warrig_skew_on',!V('warrig_skew_measured')&&Number(V('warrig_skew_on'))!==1));
  h+='</div><div class="lab">Filament, heating &amp; speed</div><div class="card">';
  h+=row('Keep loaded','If the right slot is already in the head, just a short prime instead of reload and flush',swVar('warrig_keep_load'));
@@ -990,6 +1005,7 @@ function pAfter(){var h=head('Printing &amp; after','Printer defaults. Off = lik
  h+=row('Runout sensor','The toolhead sensor pauses the print when filament runs out',swVar('warrig_runout'));
  h+=row('Power-loss resume','Saves the position every 10 s; after a power cut the screen offers to resume',swConf('plr',1));
  h+=row('Firmware retraction','Retraction tuned on the printer. Orca\'s printer profile must use firmware retraction (G10/G11).',swVar('warrig_fwretract'));
+ h+=row('Soft filament speed','Print speed for TPU, TPE and PEBA from the external spool (print macros revision 38). Off = the slicer\'s speed.',segVar('warrig_soft_cap',[[0,'Off'],[50,'50%'],[70,'70%']]));
  h+='</div><div class="lab">When the print finishes</div><div class="card">';
  h+=row('Filament after the print','Back to the tube is stock',segVar('warrig_after',[[2,'Back to the tube'],[1,'Leave in the head']]));
  h+=row('Chamber light off','',swConf('lights_off',0));
@@ -1050,7 +1066,7 @@ function pSettings(){var pl=S.plugin,h=head('Plugin settings','');
  h+=row('Set up OrcaSlicer for WarRig','Puts WarRig\'s start G-code and the WR plate in the printer profile, and turns on the WarRig step and object labels in the process profile. Save both profiles afterwards.','<button class="btn p" data-act="setup">Set up</button>','');
  var c=pl.checks||{};h+=row('Printer profile start G-code',c.start?'WarRig start G-code is in "'+esc(c.printer)+'"':'Not set up yet',c.start?'<span class="pill ok">OK</span>':'<span class="pill warn">Missing</span>','');
  h+=row('WarRig step in the process profile',c.step?'Prime line and print options are added when you slice':'Not set up yet',c.step?'<span class="pill ok">OK</span>':'<span class="pill warn">Missing</span>','');
- h+=row('Object labels','The prime line next to the print needs them',c.labels?'<span class="pill ok">On</span>':'<span class="pill warn">Off</span>','');
+ h+=row('Object labels','Skip object and the print-area bed mesh need them',c.labels?'<span class="pill ok">On</span>':'<span class="pill warn">Off</span>','');
  h+='</div><div class="lab">Plugin</div><div class="card">';
  h+=row('Show notices','After slicing and when the printer answers',sw(pl.notices,'data-plugin="notices" data-val="'+(pl.notices?0:1)+'"'),'');
  h+='</div></div><div class="cola"><div class="box" style="text-align:center"><svg width="64" height="64" viewBox="0 0 64 64"><path d="M32 3l25 14.5v29L32 61 7 46.5v-29z" fill="none" stroke="#FF7A1A" stroke-width="3.5" stroke-linejoin="round"/><text x="32" y="40" text-anchor="middle" font-family="Segoe UI,sans-serif" font-weight="800" font-style="italic" font-size="20" fill="#FF7A1A">WR</text></svg><div class="h" style="font-size:20px">WarRig for OrcaSlicer</div><div class="sub">Plugin '+esc(pl.version)+' · WarRig Link api 2<br>Needs OrcaSlicer 2.5 or newer</div></div><div class="box sub">Home network only. OrcaSlicer asks once to let the plugin reach your printer; after changing the address, restart OrcaSlicer.</div></div></div>';return h;}
@@ -1145,7 +1161,7 @@ function render(){var b=document.getElementById('body'),w=document.getElementByI
  if(!pl.host){w.textContent='No printer yet';b.innerHTML='<div class="lock">Add your printer in the WarRig tab &gt; Plugin settings.</div>';return;}
  if(p.ok===false){w.innerHTML='<span style="color:#F0A318">Printer offline</span>';}
  else if(!p.warrig){w.innerHTML='<span style="color:#F0A318">Not on WarRig</span>';b.innerHTML='<div class="lock">This printer isn\'t running WarRig. Your G-code is left exactly as OrcaSlicer makes it.</div>';return;}
- else w.innerHTML='<span style="color:#6BD58A">'+esc(pl.host_text)+' · BUILD '+esc((p.info||{}).build)+' · unlocked</span>';
+ else w.innerHTML='<span style="color:#6BD58A">'+esc(pl.host_text)+' · '+esc((p.info||{}).version||'WarRig')+' · unlocked</span>';
  var one=pl.one||{},h='<div class="wrap">';
  var v=p.vars||{},F='<i class="src f">FILE</i>',PR='<i class="src s">PRINTER</i>',SC='<i class="src p">SCREEN</i>',OR='<i class="src f">ORCA</i>';
  function pick(k,a,b){var x=one[k];return (x===null||x===undefined)?b+PR:a[x]+F;}
@@ -1157,11 +1173,10 @@ function render(){var b=document.getElementById('body'),w=document.getElementByI
  h+='<div class="kv2"><span>Filament</span><b>'+pick('reload',{1:'Reload',0:'Keep loaded'},Number(v.warrig_keep_load)?'Keep loaded':'Reload')+'</b></div>';
  h+='<div class="kv2"><span>After the print</span><b>'+pick('after',{1:'Leave in head',2:'Back to tube'},Number(v.warrig_after)===1?'Leave in head':'Back to tube')+'</b></div>';
  h+='<div class="kv2"><span>Build plate</span><b>'+(pp!=='auto'?esc(PN[pp]||pp)+SC:esc(pl.bed_type||'As picked in Orca')+OR)+'</b></div>';
- h+='<div class="kv2"><span>Prime line</span><b>'+(pl.prime_near?'Next to the print':'Stock front lines')+F+'</b></div>';
+ h+='<div class="kv2"><span>Prime line</span><b>Stock front lines'+PR+'</b></div>';
  h+='<div class="d" style="margin-top:6px">FILE choices are written into the G-code when you slice, so they go with the file, even by USB. Keep only works when the head still holds the same slot.</div></div>';
  h+='<div class="lab">In the file</div>';
- h+='<div class="r"><div class="rt"><div>Prime next to the print'+TO+'<div class="d">Off = the stock two front lines</div></div><button class="sw'+(pl.prime_near?' on':'')+'" data-prime="'+(pl.prime_near?0:1)+'"><i></i></button></div></div>';
- h+='<div class="r"><div class="rt"><div>Build plate'+TO+'<div class="d">'+(((p.vars||{}).warrig_plate_pick||'auto')==='auto'?'The plate picked in Orca is used':'The printer is set to <b>'+esc(p.vars.warrig_plate_pick)+'</b>, which wins over Orca')+'</div></div><b>'+esc(pl.bed_type||'')+'</b></div></div>';
+  h+='<div class="r"><div class="rt"><div>Build plate'+TO+'<div class="d">'+(((p.vars||{}).warrig_plate_pick||'auto')==='auto'?'The plate picked in Orca is used':'The printer is set to <b>'+esc(p.vars.warrig_plate_pick)+'</b>, which wins over Orca')+'</div></div><b>'+esc(pl.bed_type||'')+'</b></div></div>';
  h+='<div class="lab">This print only</div>';
  h+='<div class="r"><div>Bed mesh'+TT+'</div>'+seg('mesh',[['','Printer'],[1,'Probe'],[0,'Use saved']],one.mesh===null||one.mesh===undefined?'':one.mesh)+'</div>';
  h+='<div class="r"><div>Z tilt'+TT+'</div>'+seg('ztilt',[['','Printer'],[1,'Level'],[0,'Skip']],one.ztilt===null||one.ztilt===undefined?'':one.ztilt)+'</div>';
@@ -1514,7 +1529,7 @@ class Runtime:
             one = {k: v for k, v in (d.get("one") or {}).items() if v is not None}
             done = []
             if macros >= 30:
-                found, start, lines = patch_file(ctx.gcode_path, d.get("prime_near", 1), one, macros)
+                found, start, lines = patch_file(ctx.gcode_path, 0, one, macros)   # 1.2.3: the printer draws the stock front lines (NEAR ignored since macros 35)
                 if not found or not start:
                     notes.append("This printer profile has no WarRig start G-code. WarRig tab > Plugin settings > Set up.")
                 else:
