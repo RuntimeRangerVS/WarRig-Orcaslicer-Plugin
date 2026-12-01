@@ -11,6 +11,7 @@
   <img alt="WarRig" src="https://img.shields.io/badge/WarRig-BUILD%2060-555">
   <img alt="OrcaSlicer" src="https://img.shields.io/badge/OrcaSlicer-2.5%20or%20newer-555">
   <img alt="WarRig Link" src="https://img.shields.io/badge/WarRig%20Link-api%202-555">
+  <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-555">
 </p>
 
 # WarRig for OrcaSlicer
@@ -42,6 +43,7 @@ makes it.
 - [Set up OrcaSlicer](#set-up-orcaslicer)
 - [Safety](#safety)
 - [FAQ](#faq)
+- [License](#license)
 - [Disclaimer](#disclaimer)
 
 ---
@@ -187,6 +189,12 @@ G10/G11, so retraction comes from Orca for that file.
 
 **Can it change Orca's filament list to match the BOX?** No. The Filament & BOX page shows which slot matches which
 filament; you pick the filaments in Prepare and choose the slot for each colour in the WarRig panel.
+
+## License
+
+WarRig for OrcaSlicer is free software under the **GNU Affero General Public License v3.0** - the same licence as
+OrcaSlicer. You may use, study, change and share it; if you share a changed version, it must stay under the same
+licence with its source. See [LICENSE](LICENSE).
 
 ## Disclaimer
 
