@@ -148,10 +148,13 @@ Only addresses on your home network (or Tailscale) are accepted.
 
 ## Install
 
-1. Close OrcaSlicer.
-2. Put the `WarRig` folder (with `warrig.py`) into `%APPDATA%\OrcaSlicer\orca_plugins\`.
-3. Start OrcaSlicer. It asks once whether WarRig may reach your printer's address - say yes.
-4. Open the **WarRig** tab. If it isn't there, switch the plugin on in the Plugins window.
+1. Download `WarRig_OrcaPlugin.zip` from the [latest release](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest)
+   (or the `WarRig` folder from this repository).
+2. Close OrcaSlicer.
+3. Unzip it so the `WarRig` folder (with `warrig.py`) is in `%APPDATA%\OrcaSlicer\orca_plugins\`. Updating: replace
+   `warrig.py` - your settings in `warrig_state.json` are kept.
+4. Start OrcaSlicer. It asks once whether WarRig may reach your printer's address - say yes.
+5. Open the **WarRig** tab. If it isn't there, switch the plugin on in the Plugins window.
 
 The plugin takes the printer address from your Orca printer profile the first time. After changing the address in
 Plugin settings, restart OrcaSlicer once so it may reach the new one.
