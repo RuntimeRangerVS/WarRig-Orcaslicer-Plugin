@@ -1,11 +1,9 @@
-> [!NOTE]
-> **STILL IN TESTING** - the first release follows once it has been tested on a real printer.
-
 <p align="center">
   <img src="docs/images/hero.png" alt="WarRig for OrcaSlicer" width="100%">
 </p>
 
 <p align="center">
+  <a href="https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/RuntimeRangerVS/WarRig-Orcaslicer-Plugin?label=download&color=ff7a12"></a>
   <img alt="Printer" src="https://img.shields.io/badge/printer-QIDI%20Q2-ff7a12">
   <img alt="OrcaSlicer" src="https://img.shields.io/badge/OrcaSlicer-2.5%20or%20newer-555">
   <img alt="WarRig Link" src="https://img.shields.io/badge/WarRig%20Link-api%202-555">
@@ -160,8 +158,8 @@ Only addresses on your home network (or Tailscale) are accepted.
 
 ## Install
 
-1. Download [WarRig_OrcaPlugin.zip](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/raw/main/download/WarRig_OrcaPlugin.zip)
-   (or `WarRig/warrig.py` from this repository).
+1. Download **WarRig_OrcaPlugin.zip** from the
+   [latest release](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest).
 2. Close OrcaSlicer.
 3. Unzip it so the `WarRig` folder (with `warrig.py`) is in `%APPDATA%\OrcaSlicer\orca_plugins\`. Updating: replace
    `warrig.py` - your settings in `warrig_state.json` are kept.
