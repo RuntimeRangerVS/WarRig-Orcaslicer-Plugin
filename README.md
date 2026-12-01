@@ -7,8 +7,6 @@
 
 <p align="center">
   <img alt="Printer" src="https://img.shields.io/badge/printer-QIDI%20Q2-ff7a12">
-  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.1.0-ff9a3c">
-  <img alt="WarRig" src="https://img.shields.io/badge/WarRig-BUILD%2060-555">
   <img alt="OrcaSlicer" src="https://img.shields.io/badge/OrcaSlicer-2.5%20or%20newer-555">
   <img alt="WarRig Link" src="https://img.shields.io/badge/WarRig%20Link-api%202-555">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-555">
@@ -79,7 +77,7 @@ chamber light off, timelapse and the saved input shaper result.
 
 <p align="center"><img src="docs/images/printing_after.png" alt="Printing and after" width="100%"></p>
 
-**Air system** (WarRig BUILD 58 or newer) - Auto, Cooling, Heating and Off, the same as Control > Air system on the
+**Air system** - Auto, Cooling, Heating and Off, the same as Control > Air system on the
 screen, with every fan's live speed, the polar cooler and the chamber.
 
 <p align="center"><img src="docs/images/air_system.png" alt="Air system" width="100%"></p>
@@ -144,7 +142,7 @@ Only addresses on your home network (or Tailscale) are accepted.
 
 ## What you need
 
-- A QIDI Q2 running the WarRig Firmware Mod (BUILD 58 or newer for the air system, timelapse and the tunnel switch).
+- A QIDI Q2 running the WarRig Firmware Mod (an up-to-date WarRig for the air system, timelapse and the tunnel switch).
 - OrcaSlicer 2.5 or newer (it has the Python plugin system).
 - The printer and the PC on the same home network.
 
