@@ -5,7 +5,7 @@
 # name = "WarRig"
 # description = "WarRig Firmware Mod for the QIDI Q2: the printer's WarRig options in a WarRig tab, a WarRig panel in Prepare, with the prime line and this print's choices written into the G-code when you slice, and a read-back of what the printer used."
 # author = "RuntimeRangerVS"
-# version = "1.2.1"
+# version = "1.2.2"
 # ///
 """WarRig for OrcaSlicer.
 
@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.2.2"
 LINK_APIS = (1, 2)               # WarRig Link contract versions this plugin knows
 CLIENT_NAME = "slicer"
 
@@ -59,7 +59,7 @@ CONF = {
     "plr": (0, 1), "lights_off": (0, 1), "timelapse": (0, 1), "dry_roll": (0, 1),
     "nm_on": (0, 1), "nm_lights": (0, 1), "nm_beep": (0, 1),
     "bk_auto": (0, 1), "bk_usb": (0, 1),
-    "tw_log": (0, 1), "tw_wifi": (0, 1), "tw_klip": (0, 1), "tw_tmc": (0, 1), "tw_tun": (0, 1),
+    "tw_log": (0, 1), "tw_wifi": (0, 1), "tw_klip": (0, 1), "tw_tmc": (0, 1), "tw_tun": (0, 1), "tw_moves": (0, 1),
     "nm_from": (0, 1439), "nm_to": (0, 1439), "nm_fan": (0, 100), "nm_aux": (0, 100), "nm_bri": (5, 100),
     "brightness": (5, 100),
     "air_mode": (0, 3),         # BUILD 58: 0 Auto, 1 Cooling, 2 Heating, 3 Off
@@ -69,9 +69,9 @@ for _n in range(4):
     CONF["pre%d_b" % _n] = (0, 120)
     CONF["pre%d_c" % _n] = (0, 65)
 # conf keys that change the printer's system: the screen applies them only while idle
-SYSTEM_CONF = ("tw_log", "tw_wifi", "tw_klip", "tw_tmc", "tw_tun")
+SYSTEM_CONF = ("tw_log", "tw_wifi", "tw_klip", "tw_tmc", "tw_tun", "tw_moves")
 # keys that only exist on newer screens (shown as "needs BUILD 58" when missing from conf)
-NEWER_CONF = {"timelapse": 58, "tw_tun": 58}
+NEWER_CONF = {"timelapse": 58, "tw_tun": 58, "tw_moves": 62}
 
 STATUS_OBJECTS = (
     "print_stats=state,filename,print_duration,info,message",
@@ -516,6 +516,13 @@ class WarRig:
         value = {"rev": _num(cur.get("rev"), 0) + 1, "by": CLIENT_NAME, "conf": conf}
         self.mr.db_set("settings", value)
         self.settings = value
+        if "timelapse" in clean:
+            # Timelapse is Moonraker's own setting: switch it there too, the same call the screen and the app make
+            # (the screen also does it when it takes the settings over, BUILD 63).
+            try:
+                self.mr.post("/machine/timelapse/settings?enabled=" + ("true" if clean["timelapse"] else "false"))
+            except LinkError:
+                pass
         return value["rev"]
 
     def build(self):
@@ -908,7 +915,7 @@ function busy(){var st=(P().status||{}).state;return st==='printing'||st==='paus
 function sw(on,attrs,dis){return '<button class="sw'+(on?' on':'')+'" '+attrs+(dis?' disabled':'')+' aria-pressed="'+(on?'true':'false')+'"><i></i></button>';}
 function swVar(k,dis){return sw(Number(V(k))===1,'data-var="'+k+'" data-val="'+(Number(V(k))===1?0:1)+'"',dis);}
 function swConf(k,d,dis){var on=Number(C(k,d))===1;return sw(on,'data-conf="'+k+'" data-val="'+(on?0:1)+'"',dis);}
-var NEWER={timelapse:58,tw_tun:58,air_mode:58};
+var NEWER={timelapse:58,tw_tun:58,air_mode:58,tw_moves:62};
 function segVar(k,opts){var cur=String(V(k));return '<div class="seg">'+opts.map(function(o){return '<button class="'+(String(o[0])===cur?'on':'')+'" data-var="'+k+'" data-val="'+o[0]+'">'+esc(o[1])+'</button>';}).join('')+'</div>';}
 function row(t,d,ctrl,tag){return '<div class="row"><div class="t"><div>'+t+(tag===undefined?TP:tag)+'</div>'+(d?'<div class="d">'+d+'</div>':'')+'</div>'+ctrl+'</div>';}
 function legend(){return '<div class="box" style="font-size:12px;color:#9AA1AB;line-height:1.7"><div class="lab" style="margin:0 0 6px">Where each option lives</div><div>'+TP.replace('margin-left:7px','')+'<br>Saved on the printer. Changing it here, on the screen or in Companion changes it everywhere.</div><div style="margin-top:6px">'+TO+'<br>Part of Orca\'s profiles or this file. It goes into the G-code when you slice.</div><div style="margin-top:6px">'+TT+'<br>Picked in the WarRig panel in Prepare and sent with the print. Used once.</div></div>';}
@@ -1029,6 +1036,7 @@ function pSystem(){var d=busy(),h=head('System','Changed only while the printer 
  h+=row('Klipper first','Klipper runs ahead of the other programs',swConf('tw_klip',0,d));
  h+=row('TMC autotune','X and Y drivers, restarts Klipper (about 30 s)',swConf('tw_tmc',0,d));
  h+=row("Maker's remote tunnel off",build()&&build()<58?'Needs WarRig BUILD 58 or newer':'Stops the maker\'s own remote link. WarRig Companion, the slicer and Tailscale keep working.',swConf('tw_tun',0,d||(build()&&build()<58)));
+ h+=row('Faster probing moves',build()&&build()<62?'Needs WarRig BUILD 62 or newer':'Probe points 250 mm/s, Z tilt 300 mm/s (stock 100 / 150). Restarts Klipper (about 30 s), asks first.',swConf('tw_moves',0,d||(build()&&build()<62)));
  h+='</div><div class="lab">Backups &amp; screen</div><div class="card">';
  h+=row('Back up after changes','Config backup on the printer',swConf('bk_auto',0));
  h+=row('Copy backups to USB','',swConf('bk_usb',0));
@@ -1069,7 +1077,7 @@ document.addEventListener('click',function(e){var b=e.target.closest('button,[da
  var pg=b.getAttribute('data-page');if(pg){page=pg;render();document.getElementById('main').scrollTop=0;return;}
  var go=b.getAttribute('data-go');if(go){page=go;render();return;}
  var v=b.getAttribute('data-var');if(v!==null){var val=b.getAttribute('data-val');send({cmd:'set_var',name:v,value:val});return;}
- var c=b.getAttribute('data-conf');if(c!==null){var cv=Number(b.getAttribute('data-val'));if(c==='tw_log'&&cv===1){ask('Small system log','Older log entries on the printer are deleted. Turn it on?',function(){send({cmd:'set_conf',key:c,value:cv});},'Turn on');return;}send({cmd:'set_conf',key:c,value:cv});return;}
+ var c=b.getAttribute('data-conf');if(c!==null){var cv=Number(b.getAttribute('data-val'));if(c==='tw_log'&&cv===1){ask('Small system log','Older log entries on the printer are deleted. Turn it on?',function(){send({cmd:'set_conf',key:c,value:cv});},'Turn on');return;}if(c==='tw_moves'){ask(cv===1?'Faster probing moves?':'Faster probing moves off?',cv===1?'The head moves between the probe points at 250 mm/s (stock 100), Z tilt at 300 mm/s (stock 150), and Z homing backs off 5 mm before its second touch (stock 10). Klipper restarts (about 30 seconds); if it does not come back the change is undone.':'Bed mesh and Z tilt travel go back to the stock speeds. Klipper restarts (about 30 seconds).',function(){send({cmd:'set_conf',key:c,value:cv});},cv===1?'Switch on':'Switch off');return;}send({cmd:'set_conf',key:c,value:cv});return;}
  var ar=b.getAttribute('data-air');if(ar!==null){send({cmd:'set_air',mode:Number(ar)});return;}
  var po=b.getAttribute('data-polar');if(po!==null){send({cmd:'set_polar',value:Number(po)});return;}
  var pl=b.getAttribute('data-plugin');if(pl!==null){send({cmd:'set_plugin',key:pl,value:Number(b.getAttribute('data-val'))});return;}
