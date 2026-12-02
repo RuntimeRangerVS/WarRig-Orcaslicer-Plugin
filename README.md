@@ -65,21 +65,22 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
 
 ## The WarRig tab
 
-**Overview** - the print, nozzle / bed / chamber temperatures, the BOX, what is switched on, the last print (what you
-set next to what the printer used), versions, Pause and Stop (Stop asks twice).
+**Overview** - the print, nozzle / bed / chamber temperatures, the BOX with the grams left on each spool, what is
+switched on, the last print (what you set next to what the printer used), versions, Pause and Stop (Stop asks twice).
 
 <p align="center"><img src="docs/images/overview.png" alt="Overview" width="100%"></p>
 
-**Print start** - the printer's start mode (Stock, Quick, Fastest or Custom), build plate, bed mesh (KAMP / Adaptive /
-Whole bed), skip and smart bed mesh, skip Z tilt, Z tilt before the nozzle clean, skew correction, keep loaded,
-preheat early, speed-ups, skip nozzle wipe, chamber pre-heat and the Z offset for each plate. Stock, Quick and Fastest
-are picked on the printer screen; changing a start switch here makes it Custom.
+**Print start** - the printer's start mode (Stock, Quick, Fastest or Custom), build plate, bed mesh (Stock / Area
+only / Whole bed), reuse bed mesh (No / If same / Always), Z tilt (Every print / Before nozzle clean / Skip), faster
+probing moves, skew correction, keep filament loaded, faster print start, preheat early, chamber pre-heat, and the
+Z offset and first-layer bed boost for each plate. Stock, Quick and Fastest are picked on the printer screen; changing a
+start option here makes it Custom. The names are the same as on the printer screen and in WarRig Companion.
 
 <p align="center"><img src="docs/images/print_start.png" alt="Print start" width="100%"></p>
 
-**Printing & after** - quiet mode, runout sensor, power-loss resume, firmware retraction, soft filament speed (TPU,
-TPE and PEBA from the external spool), filament after the print, chamber light off, timelapse and the saved input
-shaper result.
+**Printing & after** - quiet mode (Off / 70% speed / Silent), runout sensor, power-loss resume, firmware retraction,
+TPU speed (TPU, TPE and PEBA at 50%, 70% or the slicer's speed), leave filament in head, light off after print,
+timelapse and the saved input shaper result.
 
 <p align="center"><img src="docs/images/printing_after.png" alt="Printing and after" width="100%"></p>
 
@@ -90,11 +91,11 @@ screen, with every fan's live speed, the polar cooler and the chamber.
 
 <table>
 <tr>
-<td width="50%"><b>Filament & BOX</b> - live slots with the filament name (e.g. QIDI PLA Basic), the head sensor, drying, and which BOX slot matches each Orca filament.<br><img src="docs/images/filament_box.png" alt="Filament and BOX"></td>
+<td width="50%"><b>Filament & BOX</b> - live slots with the filament name (e.g. QIDI PLA Basic) and the grams left, the head sensor, drying, which BOX slot matches each Orca filament, and the spool weight and Spoolman switches.<br><img src="docs/images/filament_box.png" alt="Filament and BOX"></td>
 <td width="50%"><b>Presets & night mode</b> - the four preheat presets and night mode, held to the printer's own limits.<br><img src="docs/images/presets_night.png" alt="Presets and night mode"></td>
 </tr>
 <tr>
-<td><b>System</b> - the system tweaks (only while idle), faster probing moves and config backups.<br><img src="docs/images/system.png" alt="System"></td>
+<td><b>System</b> - the system tweaks (only while idle), printer sounds (stock beeps, print done, filament runout, error) and config backups.<br><img src="docs/images/system.png" alt="System"></td>
 <td><b>Plugin settings</b> - printer address or WarRig Link, API key, Set up and its checks.<br><img src="docs/images/plugin_settings.png" alt="Plugin settings"></td>
 </tr>
 </table>
@@ -154,7 +155,7 @@ Only addresses on your home network (or Tailscale) are accepted.
 
 ## What you need
 
-- A QIDI Q2 running the WarRig Firmware Mod (an up-to-date WarRig for the air system, timelapse and the tunnel switch).
+- A QIDI Q2 running the WarRig Firmware Mod (WarRig V1.0 for every option).
 - OrcaSlicer 2.5 or newer (it has the Python plugin system).
 - The printer and the PC on the same home network.
 
@@ -195,7 +196,7 @@ Orca shows both profiles as changed - save them. The checks under Set up turn gr
 address it was given at start-up.
 
 **The last print shows amber.** The printer did something other than what you picked, and the notice says why - for
-example, Keep loaded only works when the head still holds filament from the same slot, and a missing saved mesh is
+example, Keep filament loaded only works when the head still holds filament from the same slot, and a missing saved mesh is
 probed once.
 
 **Colour to BOX slot was refused.** The printer applies it while nothing is printing. If a print was already running,
