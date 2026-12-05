@@ -48,18 +48,20 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
 
 ## What it does
 
-- **WarRig tab** - Overview, Print start, Printing & after, Filament & BOX, Presets & night mode, System,
-  Air system and Plugin settings. The same options as the printer screen, with the same defaults: every change to
+- **WarRig tab** - Overview, Before print, During print, After print, Filament & BOX, Presets & night mode,
+  System, Air system and Plugin settings, grouped like Print options on the printer screen. The same options as the printer screen, with the same defaults: every change to
   how a print runs is off until you switch it on.
 - **WarRig panel** - docked beside the 3D view in Prepare. Shows what this print will use and where each setting
-  comes from. Bed mesh, Z tilt, reload and after-the-print for one print are written into the G-code; colour-to-BOX-slot
-  is sent with the print.
+  comes from. Bed mesh, Z tilt, reload, after-the-print and colour-to-BOX-slot for one print are written into
+  the G-code.
 - **WarRig print start** - a slicing step that writes this print's choices into the file, just before `PRINT_START`,
   so they go with the file - Print button, USB stick or a later upload.
 - **Read-back** - when the print starts, the printer reports what it actually used. OrcaSlicer shows it as a notice
   (green when it matches, amber with the reason when it doesn't) and on the Overview page.
 - **Set up** - one button puts WarRig's start G-code and the WR build plate into your Orca printer profile, and the
-  WarRig step and object labels into the process profile.
+  WarRig step and object labels into the process profile, and saves them in your own profiles.
+- **Light and dark mode** - follows OrcaSlicer's theme.
+- **No waiting** - the printer is read in the background, so OrcaSlicer never pauses for the network.
 - **Notices** - after slicing and when a print starts: what the printer used, printer offline, firmware retraction on
   the printer but not in Orca.
 
@@ -70,19 +72,21 @@ switched on, the last print (what you set next to what the printer used), versio
 
 <p align="center"><img src="docs/images/overview.png" alt="Overview" width="100%"></p>
 
-**Print start** - the printer's start mode (Stock, Quick, Fastest or Custom), build plate, bed mesh (Stock / Area
+**Before print** - the printer's start mode (Stock, Quick, Fastest or Custom), build plate, bed mesh (Stock / Area
 only / Whole bed), reuse bed mesh (No / If same / Always), Z tilt (Every print / Before nozzle clean / Skip), faster
-probing moves, skew correction, keep filament loaded, faster print start, preheat early, chamber pre-heat, and the
-Z offset and first-layer bed boost for each plate. Stock, Quick and Fastest are picked on the printer screen; changing a
+probing moves, keep filament loaded, faster print start, preheat early, heat soak (Off or 5 to 30 minutes, for prints
+that heat the chamber), and the Z offset and first-layer bed boost for each plate. Stock, Quick and Fastest are picked on the printer screen; changing a
 start option here makes it Custom. The names are the same as on the printer screen and in WarRig Companion.
 
-<p align="center"><img src="docs/images/print_start.png" alt="Print start" width="100%"></p>
+<p align="center"><img src="docs/images/print_start.png" alt="Before print" width="100%"></p>
 
-**Printing & after** - quiet mode (Off / 70% speed / Silent), runout sensor, power-loss resume, firmware retraction,
-TPU speed (TPU, TPE and PEBA at 50%, 70% or the slicer's speed), leave filament in head, light off after print,
-timelapse and the saved input shaper result.
+**During print** - quiet mode (Off / 70% speed / Silent), runout sensor, power-loss resume, firmware retraction,
+TPU speed (TPU, TPE and PEBA at 50%, 70% or the slicer's speed), skew correction, timelapse, chamber pre-heat and the
+saved input shaper result.
 
-<p align="center"><img src="docs/images/printing_after.png" alt="Printing and after" width="100%"></p>
+<p align="center"><img src="docs/images/printing_after.png" alt="During print" width="100%"></p>
+
+**After print** - leave filament in head and light off after print.
 
 **Air system** - Auto, Cooling, Heating and Off, the same as Control > Air system on the
 screen, with every fan's live speed, the polar cooler and the chamber.
@@ -114,11 +118,10 @@ Open it from the Overview page. It sits beside the 3D view and follows the print
 - Z tilt - printer setting, level, or skip.
 - Reload filament - printer setting, reload, or keep what is in the head.
 - After the print - printer setting, leave in the head, or back to the tube.
-- Colour to BOX slot - which slot each Orca filament prints from.
+- Colour to BOX slot - same number (filament 1 from S1, 2 from S2...) or a slot you pick.
 
-Bed mesh, Z tilt, reload and after the print are written into the G-code when you slice, so they work with Orca's
-**Print** button, a USB stick or a file uploaded later. An exported file keeps them. Colour to BOX slot is sent when
-you press **Print** with the printer as the target.
+All of these are written into the G-code when you slice, so they work with Orca's **Print** button, a USB stick or a
+file uploaded later. An exported file keeps them.
 
 **Last print** - when the print starts, the panel shows what the printer used. If something differs from what you
 picked, it says why - for example, Keep only works when the head still holds the same slot.
@@ -180,7 +183,11 @@ WarRig tab > **Plugin settings** > **Set up**:
 - Process profile: the **WarRig print start** step and object labels (skip object and the print-area bed mesh need
   them).
 
-Orca shows both profiles as changed - save them. The checks under Set up turn green when everything is in place.
+When they are your own profiles, Set up saves the change into them straight away. A built-in profile can't be
+changed: save it as your own profile in OrcaSlicer first. The checks under Set up turn green when everything is in
+place, and show "Not saved" when a change is only in the open copy of a profile.
+
+OrcaSlicer asks once to let the plugin run in the background and change your profiles folder - say yes.
 
 ## Safety
 
@@ -199,8 +206,8 @@ address it was given at start-up.
 example, Keep filament loaded only works when the head still holds filament from the same slot, and a missing saved mesh is
 probed once.
 
-**Colour to BOX slot was refused.** The printer applies it while nothing is printing. If a print was already running,
-or the upload was slow and the print started first, it refuses and nothing is changed.
+**Colour to BOX slot.** With no slot picked, filament 1 prints from S1, filament 2 from S2 and so on. A slot you pick
+in the panel goes into the file for that print only.
 
 **Firmware retraction notice.** The printer has firmware retraction on but the Orca printer profile doesn't use
 G10/G11, so retraction comes from Orca for that file.
