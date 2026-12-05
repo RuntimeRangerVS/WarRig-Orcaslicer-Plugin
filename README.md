@@ -31,7 +31,7 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
 
 ## Contents
 
-- [What's new in 1.4.0](#whats-new-in-140)
+- [What's new in 1.4.8](#whats-new-in-148)
 - [What it does](#what-it-does)
 - [The WarRig tab](#the-warrig-tab)
 - [The WarRig panel in Prepare](#the-warrig-panel-in-prepare)
@@ -47,18 +47,24 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
 
 ---
 
-## What's new in 1.4.0
+## What's new in 1.4.8
 
-- **Updates itself** - checks this repository's releases once a day. When there's a newer version, OrcaSlicer shows a
-  notice with **Update now**: it downloads the release, checks the file and keeps your settings. The new version
-  starts the next time you open OrcaSlicer. Switch it off or check by hand in Plugin settings.
-- **Speed per object** - while printing, the Overview lists each object with 100%, 75%, 50% or 30% speed, like
-  Speed > Per object on the printer screen. Only that object changes; the others keep your speed.
-- **Heat soak** - Off or 5 to 30 minutes on Before print, with the time left on the Overview while it soaks.
-- **Pages match the printer screen** - Before print, During print and After print.
-- **Colour to BOX slot** - with no slot picked, filament 1 prints from S1, 2 from S2 and so on. A slot you pick goes
-  into the G-code.
-- **Set up saves your profiles**, **light and dark mode**, and **no more freezes** while the plugin reads the printer.
+- **Finds your printer** - follows the printer you pick in OrcaSlicer, and reads the addresses saved in your own
+  printer profiles. A new address is allowed there and then when OrcaSlicer asks - no restart.
+- **Faster and lighter** - one read for all WarRig records, quicker updates while printing and slower when idle,
+  and the pages only redraw when something changed.
+- **Stock screen = locked** - when the printer is switched back to the stock screen, every WarRig option is locked
+  and your G-code is sent exactly as OrcaSlicer makes it, the same as a printer without WarRig.
+- **Access code** - a box in Plugin settings for the printer's access code (Settings > Network on the printer). It
+  also fills in OrcaSlicer's API Key, so Print still works. Ready for when the access code is switched on.
+- **Clearer messages** - "Access code needed", "Stock screen" and real errors instead of "Not checked yet".
+- **Panel button** - Open the WarRig panel now says it opened in the Prepare tab, where OrcaSlicer shows it.
+
+### 1.4.0
+
+- **Updates itself** - checks this repository's releases once a day and asks before installing.
+- **Speed per object**, **heat soak**, pages that match the printer screen, colour to BOX slot in the G-code,
+  Set up saves your profiles, light and dark mode, and no freezes while the plugin reads the printer.
 
 ---
 
@@ -125,7 +131,8 @@ screen, with every fan's live speed, the polar cooler and the chamber.
 
 <img align="right" src="docs/images/panel.png" alt="WarRig panel" width="300">
 
-Open it from the Overview page. It sits beside the 3D view and follows the printer live.
+Open it from the Overview page, then go to the **Prepare** tab: OrcaSlicer only shows plugin panels in Prepare and
+Preview. It sits beside the 3D view and follows the printer live.
 
 **This print will use** - every setting for the next print and where it comes from: **FILE** (set here or in Orca),
 **PRINTER** (the printer's saved setting), **SCREEN** (picked on the printer screen) or **ORCA**.
@@ -164,6 +171,7 @@ service - and Klipper's saved variables, exactly as the WarRig screen and WarRig
 
 - `warrig.info` tells the plugin the printer runs WarRig, which build and which limits. No record = stock printer =
   everything locked.
+- `warrig.clients` - the WarRig screen checks in every minute. When it stops (stock screen on), everything is locked.
 - `warrig.settings` holds the shared settings; every write is checked against the printer's limits.
 - This print's choices travel in the G-code as Klipper saved variables (`warrig_once_*`), the same ones the screen's
   Start print page sets. `PRINT_START` reads them and resets them.
@@ -192,8 +200,10 @@ Only addresses on your home network (or Tailscale) are accepted.
 After that the plugin updates itself: press **Update now** when OrcaSlicer says a new version is out. Your settings in
 `warrig_state.json` are kept.
 
-The plugin takes the printer address from your Orca printer profile the first time. After changing the address in
-Plugin settings, restart OrcaSlicer once so it may reach the new one.
+The plugin takes the printer address from your Orca printer profile (Wi-Fi icon next to the printer, **Octo/Klipper**,
+host `192.168.x.x`) and follows it when you pick another printer. You can also type it in Plugin settings - that stops
+the following until you press **Use Orca's**. When the address is new, OrcaSlicer asks whether WarRig may reach it:
+say yes. If you said no, restart OrcaSlicer once to be asked again.
 
 ## Set up OrcaSlicer
 
@@ -211,7 +221,8 @@ OrcaSlicer asks once to let the plugin run in the background and change your pro
 
 ## Safety
 
-- Nothing is written to a printer that isn't running WarRig, or that runs a newer WarRig Link than the plugin knows.
+- Nothing is written to a printer that isn't running WarRig, is on the stock screen, or runs a newer WarRig Link than
+  the plugin knows.
 - System tweaks only change while the printer is idle; "Small system log" asks first (older log entries are deleted).
 - "Turn everything off (like stock)" is refused while printing. Stop asks twice.
 - Temperatures are held to the printer's own limits.
@@ -219,8 +230,16 @@ OrcaSlicer asks once to let the plugin run in the background and change your pro
 
 ## FAQ
 
-**The tab says "Restart OrcaSlicer once".** The printer address changed. OrcaSlicer only lets a plugin reach the
-address it was given at start-up.
+**The tab says "Restart OrcaSlicer once".** OrcaSlicer was asked whether WarRig may reach a new printer address and
+the answer was no. Restart OrcaSlicer and say yes.
+
+**The tab says "The printer is on the stock screen".** WarRig is switched off on the printer, so everything is
+locked. Switch WarRig back on at the printer; the tab unlocks within a minute or so.
+
+**The tab says "Access code needed".** The printer has its access code on. Type it (Settings > Network on the
+printer) in Plugin settings > Access code.
+
+**Open the WarRig panel does nothing.** It opened in the Prepare tab - OrcaSlicer hides plugin panels on other tabs.
 
 **The last print shows amber.** The printer did something other than what you picked, and the notice says why - for
 example, Keep filament loaded only works when the head still holds filament from the same slot, and a missing saved mesh is
