@@ -31,6 +31,7 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
 
 ## Contents
 
+- [What's new in 1.4.0](#whats-new-in-140)
 - [What it does](#what-it-does)
 - [The WarRig tab](#the-warrig-tab)
 - [The WarRig panel in Prepare](#the-warrig-panel-in-prepare)
@@ -43,6 +44,21 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
 - [FAQ](#faq)
 - [License](#license)
 - [Disclaimer](#disclaimer)
+
+---
+
+## What's new in 1.4.0
+
+- **Updates itself** - checks this repository's releases once a day. When there's a newer version, OrcaSlicer shows a
+  notice with **Update now**: it downloads the release, checks the file and keeps your settings. The new version
+  starts the next time you open OrcaSlicer. Switch it off or check by hand in Plugin settings.
+- **Speed per object** - while printing, the Overview lists each object with 100%, 75%, 50% or 30% speed, like
+  Speed > Per object on the printer screen. Only that object changes; the others keep your speed.
+- **Heat soak** - Off or 5 to 30 minutes on Before print, with the time left on the Overview while it soaks.
+- **Pages match the printer screen** - Before print, During print and After print.
+- **Colour to BOX slot** - with no slot picked, filament 1 prints from S1, 2 from S2 and so on. A slot you pick goes
+  into the G-code.
+- **Set up saves your profiles**, **light and dark mode**, and **no more freezes** while the plugin reads the printer.
 
 ---
 
@@ -62,6 +78,7 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
   WarRig step and object labels into the process profile, and saves them in your own profiles.
 - **Light and dark mode** - follows OrcaSlicer's theme.
 - **No waiting** - the printer is read in the background, so OrcaSlicer never pauses for the network.
+- **Updates** - checks for a newer plugin once a day and installs it when you press Update now.
 - **Notices** - after slicing and when a print starts: what the printer used, printer offline, firmware retraction on
   the printer but not in Orca.
 
@@ -167,10 +184,13 @@ Only addresses on your home network (or Tailscale) are accepted.
 1. Download **WarRig_OrcaPlugin.zip** from the
    [latest release](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest).
 2. Close OrcaSlicer.
-3. Unzip it so the `WarRig` folder (with `warrig.py`) is in `%APPDATA%\OrcaSlicer\orca_plugins\`. Updating: replace
-   `warrig.py` - your settings in `warrig_state.json` are kept.
-4. Start OrcaSlicer. It asks once whether WarRig may reach your printer's address - say yes.
+3. Unzip it so the `WarRig` folder (with `warrig.py`) is in `%APPDATA%\OrcaSlicer\orca_plugins\`.
+4. Start OrcaSlicer. It asks once whether WarRig may reach your printer and GitHub (for updates), run in the
+   background and save your profiles - say yes.
 5. Open the **WarRig** tab. If it isn't there, switch the plugin on in the Plugins window.
+
+After that the plugin updates itself: press **Update now** when OrcaSlicer says a new version is out. Your settings in
+`warrig_state.json` are kept.
 
 The plugin takes the printer address from your Orca printer profile the first time. After changing the address in
 Plugin settings, restart OrcaSlicer once so it may reach the new one.
