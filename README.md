@@ -60,12 +60,6 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
 - **Clearer messages** - "Access code needed", "Stock screen" and real errors instead of "Not checked yet".
 - **Panel button** - Open the WarRig panel now says it opened in the Prepare tab, where OrcaSlicer shows it.
 
-### 1.4.0
-
-- **Updates itself** - checks this repository's releases once a day and asks before installing.
-- **Speed per object**, **heat soak**, pages that match the printer screen, colour to BOX slot in the G-code,
-  Set up saves your profiles, light and dark mode, and no freezes while the plugin reads the printer.
-
 ---
 
 ## What it does
