@@ -31,7 +31,7 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
 
 ## Contents
 
-- [What's new in 1.4.8](#whats-new-in-148)
+- [What's new in 1.5.1](#whats-new-in-151)
 - [What it does](#what-it-does)
 - [The WarRig tab](#the-warrig-tab)
 - [The WarRig panel in Prepare](#the-warrig-panel-in-prepare)
@@ -47,18 +47,23 @@ Use it at your own risk - the developer takes no responsibility for damage to yo
 
 ---
 
-## What's new in 1.4.8
+## What's new in 1.5.1
 
-- **Finds your printer** - follows the printer you pick in OrcaSlicer, and reads the addresses saved in your own
-  printer profiles. A new address is allowed there and then when OrcaSlicer asks - no restart.
-- **Faster and lighter** - one read for all WarRig records, quicker updates while printing and slower when idle,
-  and the pages only redraw when something changed.
-- **Stock screen = locked** - when the printer is switched back to the stock screen, every WarRig option is locked
-  and your G-code is sent exactly as OrcaSlicer makes it, the same as a printer without WarRig.
-- **Access code** - a box in Plugin settings for the printer's access code (Settings > Network on the printer). It
-  also fills in OrcaSlicer's API Key, so Print still works. Ready for when the access code is switched on.
-- **Clearer messages** - "Access code needed", "Stock screen" and real errors instead of "Not checked yet".
-- **Panel button** - Open the WarRig panel now says it opened in the Prepare tab, where OrcaSlicer shows it.
+- **External spool (EXT)** - shown next to the BOX slots with its filament, colour and grams left: Loaded, On the
+  side holder or Not set. It also counts as a match for your Orca filaments.
+- **Objects map** - while printing, the Overview shows the plate from above with each object numbered, like the
+  printer screen. Green is printing now, grey is skipped.
+- **Skip an object** - a Skip button for each object. It asks first and can't be undone for that print.
+- **Filament change** - during the print start, a card shows the change (for example S1 → S3) and whether it is
+  changing or flushing.
+- **External spool warning** - when the file starts on a filament the BOX doesn't have, OrcaSlicer says so when you
+  slice: the printer prints it from the external spool with the BOX off, so load it first or pick a BOX slot.
+- **Setup** - Before print shows the setup picked on the printer: A Standard, B Fast, C Quiet or your own settings.
+- **Finds your printer** - follows the printer you pick in OrcaSlicer and the addresses saved in your printer
+  profiles. A new address is allowed there and then when OrcaSlicer asks - no restart.
+- **Access code** - Plugin settings > Access code works with the printer's access code (Settings > Network). It also
+  fills in OrcaSlicer's API Key, so Print still works.
+- **Stock screen = locked**, faster updates, and clearer messages.
 
 ---
 
