@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/RuntimeRangerVS/WarRig-Orcaslicer-Plugin?label=download&color=ff7a12"></a>
-  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.5.2-ff7a12">
+  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.5.3-ff7a12">
   <img alt="Printer" src="https://img.shields.io/badge/printer-QIDI%20Q2-ff7a12">
   <img alt="OrcaSlicer" src="https://img.shields.io/badge/OrcaSlicer-2.5%20or%20newer-555">
   <img alt="WarRig" src="https://img.shields.io/badge/WarRig-V1.0-555">
@@ -32,7 +32,7 @@ left exactly as OrcaSlicer makes it.
 
 ## Contents
 
-- [What's new in 1.5.2](#whats-new-in-152)
+- [What's new in 1.5.3](#whats-new-in-153)
 - [Install](#install)
 - [Connect to your printer](#connect-to-your-printer)
 - [Set up OrcaSlicer](#set-up-orcaslicer)
@@ -48,7 +48,7 @@ left exactly as OrcaSlicer makes it.
 
 ---
 
-## What's new in 1.5.2
+## What's new in 1.5.3
 
 - **Objects map and Skip** - while printing, the plate from above with each object numbered, like the printer
   screen. Each object has its own speed and a Skip button.
@@ -58,7 +58,8 @@ left exactly as OrcaSlicer makes it.
 - **External spool warning** - when a file starts on a filament the BOX doesn't have, OrcaSlicer tells you when you
   slice.
 - **Keep filament in head** - one switch, like on the printer: stays in the head between prints, no reload.
-- **Board fan** - Stock, or 25 / 40 / 60 % when idle and full speed when heating or printing.
+- **Board fan** - Stock, or 25 / 40 / 60 % when idle: full speed when printing, heating or the extruder runs, and
+  faster when the printer gets warm. The Air system page shows its live speed and the printer computer's temperature.
 - **Setup** - shows the setup picked in the printer's setup wizard: A Standard, B Fast, C Quiet or your own.
 - **Finds your printer** - follows the printer picked in OrcaSlicer, with no restart for a new address.
 - **Access code** - works with the printer's access code and fills in OrcaSlicer's API Key for you.
@@ -68,10 +69,10 @@ left exactly as OrcaSlicer makes it.
 
 ## Install
 
-Plugin 1.5.2 is made for the newest WarRig V1.0. You need a QIDI Q2 running WarRig V1.0,
+Plugin 1.5.3 is made for the newest WarRig V1.0. You need a QIDI Q2 running WarRig V1.0,
 OrcaSlicer 2.5 or newer, and the printer and PC on the same home network.
 
-1. Download **WarRig_OrcaPlugin.zip** (plugin 1.5.2) from the
+1. Download **WarRig_OrcaPlugin.zip** (plugin 1.5.3) from the
    [latest release](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest)
    (or [download/WarRig_OrcaPlugin.zip](download/WarRig_OrcaPlugin.zip)).
 2. In OrcaSlicer open **Plugins** > **Install local plugin** and pick the zip - or close OrcaSlicer and unzip it so
@@ -146,7 +147,7 @@ correction, timelapse, chamber pre-heat and the saved input shaper result.
 <table>
 <tr>
 <td width="50%"><b>After print</b> - keep filament in head and light off after the print.<br><img src="docs/images/after_print.png" alt="After print"></td>
-<td width="50%"><b>Air system</b> - Auto, Cooling, Heating and Off like Control > Air system on the screen, with every fan's live speed, the polar cooler and the chamber.<br><img src="docs/images/air_system.png" alt="Air system"></td>
+<td width="50%"><b>Air system</b> - Auto, Cooling, Heating and Off like Control > Air system on the screen, with every fan's live speed (board fan included), the polar cooler and the chamber.<br><img src="docs/images/air_system.png" alt="Air system"></td>
 </tr>
 <tr>
 <td><b>Filament & BOX</b> - the slots and the EXT spool with filament names and grams left, drying, which slot matches each Orca filament, spool weight and Spoolman.<br><img src="docs/images/filament_box.png" alt="Filament and BOX"></td>

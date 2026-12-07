@@ -5,7 +5,7 @@
 # name = "WarRig"
 # description = "WarRig Firmware Mod for the QIDI Q2: the printer's WarRig options in a WarRig tab, a WarRig panel in Prepare, with this print's choices written into the G-code when you slice, and a read-back of what the printer used."
 # author = "RuntimeRangerVS"
-# version = "1.5.2"
+# version = "1.5.3"
 # ///
 """WarRig for OrcaSlicer.
 
@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PLUGIN_VERSION = "1.5.2"
+PLUGIN_VERSION = "1.5.3"
 LINK_APIS = (1, 2)               # WarRig Link contract versions this plugin knows
 CLIENT_NAME = "slicer"
 
@@ -117,6 +117,9 @@ STATUS_OBJECTS = (
     "fan_generic%20chamber_circulation_fan=speed",
     "controller_fan%20chamber_fan=speed,rpm",
     "heater_fan%20hotend_fan=speed,rpm",
+    "controller_fan%20board_fan=speed",          # the stock board fan
+    "fan_generic%20board_fan=speed",             # (build 119) WarRig's quiet board fan, run with heat safety
+    "temperature_sensor%20warrig_board=temperature",
     "output_pin%20polar_cooler=value",
     "exclude_object=objects,excluded_objects,current_object",
     "gcode_macro%20_WR_OBJSPEED=pct",
@@ -482,7 +485,16 @@ class WarRig:
             return r
         return {"part": f("fan_generic cooling_fan"), "side": f("fan_generic auxiliary_cooling_fan"),
                 "circulation": f("fan_generic chamber_circulation_fan", False), "exhaust": f("controller_fan chamber_fan"),
-                "hotend": f("heater_fan hotend_fan"), "polar": f("output_pin polar_cooler", False)}
+                "hotend": f("heater_fan hotend_fan"), "polar": f("output_pin polar_cooler", False),
+                "board": WarRig._board(s, f)}
+
+    @staticmethod
+    def _board(s, f):
+        b = f("fan_generic board_fan", False) or f("controller_fan board_fan", False)
+        t = (s.get("temperature_sensor warrig_board") or {}).get("temperature")
+        if b is not None and t is not None:
+            b["temp"] = round(float(t))
+        return b
 
     def read_shaper(self, max_age=600):
         """Input shaper result Klipper keeps in printer.cfg (BUILD 58 shows it on the screen too)."""
@@ -1347,7 +1359,7 @@ function pAir(){var f=P().fans||{},st=P().status||{},m=Number(C('air_mode',0)),o
  h+='<div class="cols"><div class="colm">';
  if(old)h+='<div class="pill warn">The air system needs a newer WarRig on the printer.</div>';
  h+='<div class="box"><div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"><div style="flex:1;min-width:200px"><div>Mode'+TP+'</div><div class="sub">'+notes[m]+'</div></div><div class="seg">'+['Auto','Cooling','Heating','Off'].map(function(n,i){return '<button class="'+(i===m?'on':'')+'" data-air="'+i+'"'+(old?' disabled':'')+'>'+n+'</button>';}).join('')+'</div></div></div>';
- h+='<div class="lab">Fans</div><div class="grid g4">'+fan('Part',f.part)+fan('Side',f.side)+fan('Circulation',f.circulation,'')+fan('Exhaust',f.exhaust)+fan('Hotend',f.hotend)+'</div>';
+ h+='<div class="lab">Fans</div><div class="grid g4">'+fan('Part',f.part)+fan('Side',f.side)+fan('Circulation',f.circulation,'')+fan('Exhaust',f.exhaust)+fan('Hotend',f.hotend)+fan('Board',f.board,f.board&&f.board.temp!==undefined?'computer '+f.board.temp+'°':'')+'</div>';
  h+='<div class="card">'+row('Polar cooler','Can be switched by hand after picking a mode',sw(f.polar&&f.polar.pct>0,'data-polar="'+(f.polar&&f.polar.pct>0?0:1)+'"',old||!f.polar),'')+row('Chamber',st.chamber?st.chamber[0]+'° now, target '+(st.chamber[1]||'off')+(st.chamber[1]?'°':''):'No chamber heater found','','')+'</div>';
  h+='</div><div class="cola">'+legend()+'<div class="box sub">Picking a mode sends the same commands as the printer screen. Fan speeds during a print still come from Orca\'s filament cooling settings.</div></div></div>';return h;}
 function pBox(){var b=P().box||{},h=head('Filament &amp; BOX','Live from the printer');
@@ -1378,7 +1390,7 @@ function pSystem(){var d=busy(),h=head('System','Changed only while the printer 
  h+=row('Small system log','Caps the log at 50 MB (stock 500 MB). Older log entries are deleted. On by default.',swConf('tw_log',build()>=59?1:0,d));
  h+=row('Wi-Fi always awake','Wi-Fi power save off. On by default.',swConf('tw_wifi',build()>=59?1:0,d));
  h+=row('Klipper priority','Klipper runs ahead of the other programs',swConf('tw_klip',0,d));
- if(build()>=116){var bf=Number(C('tw_fan',0));bf=bf<=0?0:bf===1?40:bf<=30?25:bf<=50?40:60;h+=row('Board fan','Stock: full speed whenever the Z motors are on, so always. Quiet: lower when idle, full when the nozzle, bed or chamber heats or the extruder runs. Restarts Klipper (about 30 s), asks first.','<div class="seg">'+[[0,'Stock'],[25,'25%'],[40,'40%'],[60,'60%']].map(function(o){return '<button class="'+(bf===o[0]?'on':'')+'" data-boardfan="'+o[0]+'"'+(d?' disabled':'')+'>'+o[1]+'</button>';}).join('')+'</div>');}
+ if(build()>=116){var bf=Number(C('tw_fan',0));bf=bf<=0?0:bf===1?40:bf<=30?25:bf<=50?40:60;h+=row('Board fan',(build()>=119?'Stock: full speed whenever the Z motors are on, so always. Quiet: full when printing, heating or the extruder motor is on; when idle it speeds up if the printer gets warm (from 50°C, full at 65°C). It never stops. Restarts Klipper (about 30 s), asks first.':'Stock: full speed whenever the Z motors are on, so always. Quiet: lower when idle, full when the nozzle, bed or chamber heats or the extruder runs. Restarts Klipper (about 30 s), asks first.'),'<div class="seg">'+[[0,'Stock'],[25,'25%'],[40,'40%'],[60,'60%']].map(function(o){return '<button class="'+(bf===o[0]?'on':'')+'" data-boardfan="'+o[0]+'"'+(d?' disabled':'')+'>'+o[1]+'</button>';}).join('')+'</div>');}
  h+=row('Motor tuning (TMC)','X and Y drivers, restarts Klipper (about 30 s)',swConf('tw_tmc',0,d));
  h+=row("Maker's cloud link off",build()&&build()<58?'Needs a newer WarRig on the printer':'Stops the maker\'s own remote link. WarRig Companion, the slicer and Tailscale keep working.',swConf('tw_tun',0,d||(build()&&build()<58)));
  h+='</div><div class="lab">Printer sounds</div><div class="card">';
