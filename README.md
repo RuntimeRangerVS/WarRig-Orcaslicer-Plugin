@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/RuntimeRangerVS/WarRig-Orcaslicer-Plugin?label=download&color=ff7a12"></a>
+  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.5.2-ff7a12">
   <img alt="Printer" src="https://img.shields.io/badge/printer-QIDI%20Q2-ff7a12">
   <img alt="OrcaSlicer" src="https://img.shields.io/badge/OrcaSlicer-2.5%20or%20newer-555">
   <img alt="WarRig" src="https://img.shields.io/badge/WarRig-V1.0-555">
@@ -31,7 +32,7 @@ left exactly as OrcaSlicer makes it.
 
 ## Contents
 
-- [What's new](#whats-new)
+- [What's new in 1.5.2](#whats-new-in-152)
 - [Install](#install)
 - [Connect to your printer](#connect-to-your-printer)
 - [Set up OrcaSlicer](#set-up-orcaslicer)
@@ -47,7 +48,7 @@ left exactly as OrcaSlicer makes it.
 
 ---
 
-## What's new
+## What's new in 1.5.2
 
 - **Objects map and Skip** - while printing, the plate from above with each object numbered, like the printer
   screen. Each object has its own speed and a Skip button.
@@ -67,9 +68,10 @@ left exactly as OrcaSlicer makes it.
 
 ## Install
 
-You need a QIDI Q2 running WarRig V1.0, OrcaSlicer 2.5 or newer, and the printer and PC on the same home network.
+Plugin 1.5.2 is made for the newest WarRig V1.0. You need a QIDI Q2 running WarRig V1.0,
+OrcaSlicer 2.5 or newer, and the printer and PC on the same home network.
 
-1. Download **WarRig_OrcaPlugin.zip** from the
+1. Download **WarRig_OrcaPlugin.zip** (plugin 1.5.2) from the
    [latest release](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest)
    (or [download/WarRig_OrcaPlugin.zip](download/WarRig_OrcaPlugin.zip)).
 2. In OrcaSlicer open **Plugins** > **Install local plugin** and pick the zip - or close OrcaSlicer and unzip it so
