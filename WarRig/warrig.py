@@ -3,9 +3,9 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "WarRig"
-# description = "WarRig Firmware Mod for the QIDI Q2: the printer's WarRig options in a WarRig tab, a WarRig panel in Prepare, with the prime line and this print's choices written into the G-code when you slice, and a read-back of what the printer used."
+# description = "WarRig Firmware Mod for the QIDI Q2: the printer's WarRig options in a WarRig tab, a WarRig panel in Prepare, with this print's choices written into the G-code when you slice, and a read-back of what the printer used."
 # author = "RuntimeRangerVS"
-# version = "1.3.0"
+# version = "1.5.2"
 # ///
 """WarRig for OrcaSlicer.
 
@@ -22,11 +22,13 @@ import os
 import re
 import time
 import uuid
+import http.client
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.5.2"
 LINK_APIS = (1, 2)               # WarRig Link contract versions this plugin knows
 CLIENT_NAME = "slicer"
 
@@ -48,6 +50,7 @@ VARS = {
     "warrig_fl_cool":     {"default": 0, "values": (0, 5, 10), "macros": 39},
     "warrig_fl_textured": {"default": 0, "values": (0, 5, 10), "macros": 39},
     "warrig_chamber_pre": {"default": 0, "values": (0, 45, 50, 55, 60)},
+    "warrig_soak":        {"default": 0, "values": (0, 5, 10, 15, 20, 30), "macros": 44},   # heat soak minutes (V1.0)
     "warrig_after":       {"default": 2, "values": (1, 2), "macros": 23},
     "warrig_runout":      {"default": 1, "values": (0, 1)},
     "warrig_quiet":       {"default": 0, "values": (0, 1, 2)},                   # Off / 70% speed / Silent (2: macros 42)
@@ -69,6 +72,8 @@ COMBINED = {
     "warrig_ztilt": (("warrig_ztilt_mode", "warrig_skip_ztilt"), {0: (0, 0), 1: (1, 0), 2: (0, 1)}, {1: 36}),
     # Faster print start: the speed-ups and skipping the nozzle wipe together (print macros 28+)
     "warrig_faststart": (("warrig_fast", "warrig_skip_wipe"), {0: (0, 0), 1: (1, 1)}, {}),
+    # Keep filament in head (screen build 117): stays in the head after a print and isn't reloaded at the next
+    "warrig_keephead": (("warrig_keep_load", "warrig_after"), {0: (0, 2), 1: (1, 1)}, {1: 23}),
 }
 SPOOL_SLOTS = 17                # BOX S1..S16 and the external spool: warrig_spool_gN / warrig_spool_fullN
 # the switches a screen Start mode (Stock / Quick / Fastest) sets - changing one makes it Custom
@@ -86,13 +91,14 @@ CONF = {
     "beep": (0, 1),             # Stock beeps (homing, print end, cancel) - on by default
     "snd_done": (0, 1), "snd_runout": (0, 1), "snd_error": (0, 1),   # V1.0 printer sounds, off by default
     "air_mode": (0, 3),         # BUILD 58: 0 Auto, 1 Cooling, 2 Heating, 3 Off
+    "tw_fan": (0, 60),          # (build 116) board fan when idle: 0 stock, 25 / 40 / 60 % (full when heating or printing)
 }
 for _n in range(4):
     CONF["pre%d_n" % _n] = (0, 350)
     CONF["pre%d_b" % _n] = (0, 120)
     CONF["pre%d_c" % _n] = (0, 65)
 # conf keys that change the printer's system: the screen applies them only while idle
-SYSTEM_CONF = ("tw_log", "tw_wifi", "tw_klip", "tw_tmc", "tw_tun", "tw_moves")
+SYSTEM_CONF = ("tw_log", "tw_wifi", "tw_klip", "tw_tmc", "tw_tun", "tw_moves", "tw_fan")
 # keys that only exist on newer screens (shown as "needs BUILD 58" when missing from conf)
 NEWER_CONF = {"timelapse": 58, "tw_tun": 58, "tw_moves": 62}
 
@@ -103,14 +109,21 @@ STATUS_OBJECTS = (
     "heater_bed=temperature,target",
     "heater_generic%20chamber=temperature,target",
     "save_variables=variables",
-    "gcode_macro%20_WARRIG=version",
+    "gcode_macro%20_WARRIG=version,soak_left,soak_total",
+    "toolhead=axis_minimum,axis_maximum",
+    "warrig_hook=bed_wait",
     "fan_generic%20cooling_fan=speed,rpm",
     "fan_generic%20auxiliary_cooling_fan=speed,rpm",
     "fan_generic%20chamber_circulation_fan=speed",
     "controller_fan%20chamber_fan=speed,rpm",
     "heater_fan%20hotend_fan=speed,rpm",
     "output_pin%20polar_cooler=value",
+    "exclude_object=objects,excluded_objects,current_object",
+    "gcode_macro%20_WR_OBJSPEED=pct",
 )
+OBJ_SPEED_MACROS = 53          # speed per object (screen: Speed > Per object)
+EXT_MACROS = 55                # a filament past the BOX's slots prints from the external spool (box off for that print)
+OBJ_SPEEDS = (100, 75, 50, 30)
 # What the screen sends for each air system mode (wr_screens2.c air_apply, BUILD 58). Auto sends nothing.
 AIR_GCODE = {
     1: "SET_PIN PIN=polar_cooler VALUE=1\nM106 P3 S0\nM141 S0",
@@ -208,7 +221,28 @@ ONE_PRINT_KEYS = {
 
 
 class LinkError(Exception):
+    pass
+
+
+class AuthError(LinkError):
+    """The printer has an access code on and the plugin doesn't have the right key."""
+
+
+class HttpError(LinkError):
     """A request the printer could not do, with a sentence the person can read."""
+
+
+ACCESS_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # as on the printer screen: no I, O, 0 or 1
+
+
+def normalize_access_code(text):
+    """'wr 4tc7' / '4TC7' / 'WR-4TC7' -> 'WR-4TC7'; '' when it can't be a WarRig access code."""
+    t = "".join(ch for ch in (text or "").upper() if ch.isalnum())
+    if t.startswith("WR"):
+        t = t[2:]
+    if not 4 <= len(t) <= 12 or any(ch not in ACCESS_CHARS for ch in t):
+        return ""
+    return "WR-" + t
 
 
 def normalize_host(text):
@@ -257,32 +291,41 @@ def parse_link(text):
 
 
 class Moonraker:
+    """Moonraker over plain HTTP, one short request at a time (what OrcaSlicer's network rules allow)."""
+
     def __init__(self, base_url, api_key="", timeout=1.5):
         self.base = base_url.rstrip("/")
         self.api_key = api_key or ""
         self.timeout = timeout
 
     def _req(self, method, path, body=None, timeout=None):
-        url = self.base + path
-        data = None
         headers = {"Accept": "application/json"}
         if self.api_key:
             headers["X-Api-Key"] = self.api_key
+        data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+        code = 200
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return None
-            if e.code in (401, 403):
-                raise LinkError("The printer wants an API key. Add it in Plugin settings.")
-            raise LinkError("The printer answered with error %d." % e.code)
-        except (urllib.error.URLError, OSError, ValueError):
+            code = e.code
+            raw = b""
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
             raise LinkError("Can't reach the printer.")
+        if code == 404:
+            return None
+        if code in (401, 403):
+            raise AuthError("The printer asks for its access code. Enter it in Plugin settings."
+                            if not self.api_key else
+                            "The printer's access code was changed. Enter the new one in Plugin settings.")
+        if code == 429:
+            raise HttpError("Too many tries. Wait a minute, then try again.")
+        if code is None or code >= 400:
+            raise HttpError("The printer answered with error %s." % code)
         try:
             return json.loads(raw.decode("utf-8")).get("result")
         except (ValueError, AttributeError):
@@ -298,6 +341,35 @@ class Moonraker:
     def db_get(self, key):
         r = self.get("/server/database/item?namespace=warrig&key=" + urllib.parse.quote(key))
         return r.get("value") if isinstance(r, dict) else None
+
+    def pair(self, code):
+        """Swaps the printer's short access code (shown on its screen) for its Moonraker key, once."""
+        keep, self.api_key = self.api_key, ""      # ask without the old key
+        try:
+            r = self.post("/server/warrig/access/pair", {"code": code, "client": CLIENT_NAME}, timeout=5)
+        except AuthError:
+            raise LinkError("That access code is wrong. Check Settings > Network > Access code on the printer.")
+        except HttpError as e:
+            if "Too many" in str(e):
+                raise
+            raise LinkError("The printer didn't take the code (%s)." % e)
+        finally:
+            self.api_key = keep
+        if r is None:
+            raise LinkError("This printer has no access code yet. Update WarRig on the printer, or leave the code empty.")
+        key = (r or {}).get("api_key") if isinstance(r, dict) else None
+        if not key or not isinstance(key, str):
+            raise LinkError("The printer didn't send a key back.")
+        return key.strip()
+
+    def db_all(self):
+        """Every WarRig record in one read (Moonraker returns the whole namespace)."""
+        try:
+            r = self.get("/server/database/item?namespace=warrig")
+        except HttpError:
+            return None                        # older Moonraker: read the records one by one instead
+        v = r.get("value") if isinstance(r, dict) else None
+        return v if isinstance(v, dict) else None
 
     def db_set(self, key, value):
         return self.post("/server/database/item", {"namespace": "warrig", "key": key, "value": value})
@@ -332,12 +404,37 @@ class WarRig:
         self.last_heartbeat = 0.0
         self.shaper = None
         self.shaper_t = 0.0
+        self.stock = False          # the printer runs the stock screen (WarRig switched off): everything locked
+        self._scr_t = None          # the WarRig screen's last heartbeat time, as the printer wrote it
+        self._scr_seen = 0.0        # when that heartbeat last moved (this PC's clock)
+
+    SCREEN_QUIET = 150              # the WarRig screen checks in every 60 s; silent this long = not running
+
+    def _screen_check(self, clients):
+        """The WarRig screen writes clients.screen every 60 s. When it stops, the printer is on the stock
+        screen (or its screen is off), so the plugin locks everything, as for a printer without WarRig."""
+        t = ((clients or {}).get("screen") or {}).get("t") if isinstance(clients, dict) else None
+        now = time.monotonic()
+        if t is None:
+            self.stock = False                      # older WarRig without a heartbeat: can't tell
+            return
+        if t != self._scr_t:
+            first = self._scr_t is None
+            self._scr_t, self._scr_seen = t, now
+            # first look: trust the clocks loosely (10 min); after that, only whether it keeps moving
+            self.stock = first and (time.time() - float(t)) > 600
+            return
+        if now - self._scr_seen > self.SCREEN_QUIET:
+            self.stock = True
 
     # ---- reading -----------------------------------------------------------------------------
     def refresh(self, full=True):
         """Reads everything the pages show. Returns a dict that goes straight to the page."""
         status = self.mr.query()
-        self.info = self.mr.db_get("info")
+        db = self.mr.db_all() if full else None
+        self.info = db.get("info") if db is not None else self.mr.db_get("info")
+        if full and self.info and self.info.get("name") == "WarRig":
+            self._screen_check(db.get("clients") if db is not None else self.mr.db_get("clients"))
         self.vars = (status.get("save_variables") or {}).get("variables") or {}
         self.macros = _num((status.get("gcode_macro _WARRIG") or {}).get("version"), 0)
         if self.info and not self.macros:
@@ -345,26 +442,30 @@ class WarRig:
         out = {"ok": True, "t": int(time.time()), "status": self._status(status)}
         out["fans"] = self._fans(status)
         out["warrig"] = self.is_warrig()
+        out["stock_screen"] = bool(self.stock)
         out["info"] = self.info or {}
         out["api_ok"] = self.api_ok()
         out["macros"] = self.macros
         out["vars"] = {k: self.vars.get(k, VARS[k]["default"]) for k in VARS}
         out["vars"]["warrig_skew_measured"] = bool(self.vars.get("warrig_skew_xy"))
+        # what is in the head and how many BOX slots there are (for the external spool, EXT)
+        out["vars"]["last_load_slot"] = str(self.vars.get("last_load_slot") or "")
+        out["vars"]["box_count"] = int(_num(self.vars.get("box_count"), 0))
         for i in range(SPOOL_SLOTS):         # grams left per slot (shown read-only, like the app)
             g = self.vars.get("warrig_spool_g%d" % i)
             if g is not None and _num(g, -1) >= 0:
                 out["vars"]["warrig_spool_g%d" % i] = round(float(g), 1)
                 out["vars"]["warrig_spool_full%d" % i] = _num(self.vars.get("warrig_spool_full%d" % i), 1000) or 1000
         if full and out["warrig"]:
-            self.settings = self.mr.db_get("settings") or {"rev": 0, "conf": {}}
+            g = (lambda k: db.get(k)) if db is not None else self.mr.db_get
+            self.settings = g("settings") or {"rev": 0, "conf": {}}
             out["conf"] = dict(self.settings.get("conf") or {})
-            out["box"] = name_slots(self.mr.db_get("box") or {})
-            ack = self.mr.db_get("next_print_ack")
-            out["ack"] = ack or {}
-            ev = self.mr.db_get("events") or {}
-            out["events"] = (ev.get("list") or [])[-6:]
+            out["box"] = name_slots(g("box") or {})
+            out["ack"] = g("next_print_ack") or {}
+            ev = g("events") or {}
+            out["events"] = (ev.get("list") or [])[-6:] if isinstance(ev, dict) else []
             out["shaper"] = self.read_shaper()
-            clients = self.mr.db_get("clients") or {}
+            clients = g("clients") or {}
             out["clients"] = {k: v for k, v in clients.items() if isinstance(v, dict)}
             self.heartbeat()
         return out
@@ -383,7 +484,7 @@ class WarRig:
                 "circulation": f("fan_generic chamber_circulation_fan", False), "exhaust": f("controller_fan chamber_fan"),
                 "hotend": f("heater_fan hotend_fan"), "polar": f("output_pin polar_cooler", False)}
 
-    def read_shaper(self, max_age=60):
+    def read_shaper(self, max_age=600):
         """Input shaper result Klipper keeps in printer.cfg (BUILD 58 shows it on the screen too)."""
         if self.shaper is not None and time.time() - self.shaper_t < max_age:
             return self.shaper
@@ -418,10 +519,31 @@ class WarRig:
             "nozzle": heat("extruder"),
             "bed": heat("heater_bed"),
             "chamber": heat("heater_generic chamber"),
+            # objects in this print (needs "Label objects") and the speed set for each (print macros 53+)
+            "objects": WarRig._objects(s),
+            # heat soak in progress (print macros 44+): seconds left / total
+            "soak_left": int(_num((s.get("gcode_macro _WARRIG") or {}).get("soak_left"), 0)),
+            # (build 107) the print start waits for the bed to cool down; the printer screen can skip the wait
+            "bed_wait": int(_num((s.get("warrig_hook") or {}).get("bed_wait"), 0)),
+            "soak_total": int(_num((s.get("gcode_macro _WARRIG") or {}).get("soak_total"), 0)),
+            # the plate from above (x0, y0, x1, y1), for the object map - Q2: 270 x 270
+            "plate": WarRig._plate(s),
         }
 
+    @staticmethod
+    def _plate(s):
+        th = s.get("toolhead") or {}
+        try:
+            a, b = th.get("axis_minimum") or [], th.get("axis_maximum") or []
+            v = [float(a[0]), float(a[1]), float(b[0]), float(b[1])]
+            if v[2] - v[0] >= 50 and v[3] - v[1] >= 50:
+                return [round(x, 1) for x in v]
+        except (TypeError, ValueError, IndexError):
+            pass
+        return [0, 0, 270, 270]
+
     def is_warrig(self):
-        return bool(self.info) and self.info.get("name") == "WarRig"
+        return bool(self.info) and self.info.get("name") == "WarRig" and not self.stock
 
     def api_ok(self):
         return self.is_warrig() and _num(self.info.get("api"), 0) in LINK_APIS
@@ -447,6 +569,8 @@ class WarRig:
     def _need_link(self):
         if self.info is None:
             self.info = self.mr.db_get("info")
+        if self.stock:
+            raise LinkError("The printer is on the stock screen, so WarRig options are locked. Nothing was changed.")
         if not self.is_warrig():
             raise LinkError("This printer isn't running WarRig, so nothing was changed.")
         if not self.api_ok():
@@ -538,7 +662,7 @@ class WarRig:
         a = ["SAVE_VARIABLE VARIABLE=%s VALUE=%d" % (k, 0 if k == "warrig_soft_cap" else VARS[k]["default"])
              for k in ("warrig_skip_mesh", "warrig_smart_mesh", "warrig_fastprobe", "warrig_skip_ztilt",
                        "warrig_keep_load", "warrig_preheat", "warrig_fast", "warrig_chamber_pre",
-                       "warrig_after", "warrig_runout", "warrig_skip_wipe", "warrig_ztilt_mode", "warrig_start_mode",
+                       "warrig_after", "warrig_runout", "warrig_skip_wipe", "warrig_ztilt_mode", "warrig_start_mode", "warrig_soak",
                        "warrig_soft_cap", "warrig_fl_smooth", "warrig_fl_cool", "warrig_fl_textured")]
         self.mr.gcode("\n".join(a[:7]))
         self.mr.gcode("\n".join(a[7:]))
@@ -656,6 +780,89 @@ class WarRig:
         a = self.mr.db_get("next_print_ack") or {}
         return a if a.get("id") == request_id else None
 
+    @staticmethod
+    def _objects(s):
+        ex = s.get("exclude_object") or {}
+        pct = (s.get("gcode_macro _WR_OBJSPEED") or {}).get("pct") or {}
+        if not isinstance(pct, dict):
+            pct = {}
+        pct = {str(k).upper(): v for k, v in pct.items()}
+        skipped = set(str(x) for x in (ex.get("excluded_objects") or []))
+        cur = str(ex.get("current_object") or "")
+        out = []
+        for o in (ex.get("objects") or [])[:64]:
+            n = str((o or {}).get("name") or "")
+            if n:
+                box = None
+                try:
+                    pts = [(float(p[0]), float(p[1])) for p in ((o or {}).get("polygon") or [])]
+                    if pts:
+                        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                        box = [round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)]
+                except (TypeError, ValueError, IndexError):
+                    box = None
+                out.append({"name": n, "skipped": n in skipped, "now": n == cur,
+                            "pct": int(_num(pct.get(n.upper()), 100)), "box": box})
+        return out
+
+    def object_speed(self, name, pct):
+        """One object prints at pct% of the print speed (print macros 53+); 100 puts it back."""
+        self._need_link()
+        if self.macros and self.macros < OBJ_SPEED_MACROS:
+            raise LinkError("Needs newer WarRig print macros. On the printer: Settings > Updates > Re-install print macros.")
+        p = int(_num(pct, -1))
+        if p not in OBJ_SPEEDS:
+            raise LinkError("Not a speed this option has.")
+        n = str(name or "")
+        if not n or not re.match(r"^[A-Za-z0-9_.\-]+$", n):
+            raise LinkError("Not an object in this print.")
+        self.mr.gcode("WARRIG_OBJ_SPEED NAME=%s S=%d" % (n, p))
+        return True
+
+    def skip_object(self, name):
+        """Stops printing one object for the rest of this print (screen: Skip an object). Can't be undone."""
+        self._need_link()
+        n = str(name or "")
+        if not n or not re.match(r"^[A-Za-z0-9_.\-]+$", n):
+            raise LinkError("Not an object in this print.")
+        st = self.mr.query()
+        if ((st.get("print_stats") or {}).get("state")) not in ("printing", "paused"):
+            raise LinkError("Only while printing.")
+        names = [str((o or {}).get("name") or "") for o in ((st.get("exclude_object") or {}).get("objects") or [])]
+        if n not in names:
+            raise LinkError("Not an object in this print.")
+        self.mr.gcode("EXCLUDE_OBJECT NAME=%s" % n)
+        return True
+
+    def swap_state(self, count=60):
+        """A filament change during the print start (print macros 54+), from the console, like Home on the screen:
+        {"from": slot or -1, "to": slot, "step": "later" | "change" | "flush"} or None. 16 = external spool."""
+        r = self.mr.get("/server/gcode_store?count=%d" % int(count))
+        store = (r.get("gcode_store") or []) if isinstance(r, dict) else []
+        w, step = None, None
+        for e in store:
+            msg = str(e.get("message") or "")
+            got = parse_wrd(msg)
+            if got is not None:
+                w, step = got, "later"
+            elif w is not None:
+                if "WRS swap" in msg:
+                    step = "change"
+                elif "WRS flush" in msg:
+                    step = "flush"
+                elif "WRS done" in msg or "WRT start done" in msg:
+                    step = None
+        if w is None or step is None or w.get("reload") == "skip" or w.get("box") != "1":
+            return None
+
+        def slot(v):
+            v = str(v or "")
+            return int(v[4:]) if v.startswith("slot") and v[4:].isdigit() else -1
+        to, frm = slot(w.get("slot")), slot(w.get("last"))
+        if to < 0 or (frm == to and w.get("head") == "1" and step == "later"):
+            return None
+        return {"from": frm if w.get("head") == "1" else -1, "to": to, "step": step}
+
     def pause(self):
         self.mr.post("/printer/print/pause")
 
@@ -695,6 +902,7 @@ ONCE_BLOCK_RE = re.compile(r"^; WarRig: this print's choices[^\n]*\n(?:.*\n)*?; 
 START_RE = re.compile(r"^PRINT_START\b", re.M)
 ONCE_MACROS = 14
 ONCE_AFTER_MACROS = 23
+MAP_MACROS = 50           # print macros 50: Orca filament N = slot N unless picked; a pick sets warrig_once_map
 
 
 def once_lines(one, macros):
@@ -728,7 +936,18 @@ def file_is_soft(text):
     return any(w in first for w in SOFT_WORDS)
 
 
-def apply_once(gcode_text, one, macros, soft=False):
+def map_lines(smap):
+    """Colour to BOX slot for this print: Orca filament N (0-based) -> slot M (0-based)."""
+    out = []
+    for t, sl in sorted((_num(k, -1), _num(v, -1)) for k, v in (smap or {}).items()):
+        if 0 <= t < 16 and 0 <= sl < 16:
+            out.append("SAVE_VARIABLE VARIABLE=value_t%d VALUE='\"slot%d\"'" % (t, sl))
+    if out:
+        out.append("SAVE_VARIABLE VARIABLE=warrig_once_map VALUE=1")
+    return out
+
+
+def apply_once(gcode_text, one, macros, soft=False, smap=None):
     """Puts this print's choices before PRINT_START (replacing an older block). Returns (text, found, written)."""
     text = ONCE_BLOCK_RE.sub("", gcode_text)
     m = START_RE.search(text)
@@ -737,6 +956,8 @@ def apply_once(gcode_text, one, macros, soft=False):
     lines = once_lines(one, macros) if macros >= ONCE_MACROS else []
     if soft and macros >= 40:          # print macros 40: soft filament slows down (Print options > Soft filament speed)
         lines = lines + ["SAVE_VARIABLE VARIABLE=warrig_once_soft VALUE=1"]
+    if macros >= MAP_MACROS:
+        lines = lines + map_lines(smap)
     if not lines:
         return text, True, []
     nl = "\r\n" if "\r\n" in text[:4000] else "\n"
@@ -744,14 +965,14 @@ def apply_once(gcode_text, one, macros, soft=False):
     return text[:m.start()] + block + text[m.start():], True, lines
 
 
-def patch_file(path, near, one=None, macros=0):
+def patch_file(path, near, one=None, macros=0, smap=None):
     """Prime line and this print's choices. Returns (prime_found, start_found, once_lines)."""
     with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
         head = f.read(400000)          # the start G-code is near the top
         rest = f.read()
     new, found = apply_prime(head, near)
     soft = file_is_soft(rest[-400000:] if rest else head)
-    new, start, lines = apply_once(new, one, macros, soft)
+    new, start, lines = apply_once(new, one, macros, soft, smap)
     if new != head:
         with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
             f.write(new)
@@ -872,6 +1093,8 @@ DEFAULT_STATE = {
     "pending_notice": "",
     "last_step_notice": "",
     "asked_orca": 0,
+    "host_auto": 1,             # follow the printer selected in OrcaSlicer (0 once an address is typed in)
+    "known_hosts": [],          # printer addresses used before (asked for at load, so no restart is needed)
 }
 
 
@@ -904,17 +1127,22 @@ class StateFile:
             return False
 
 TAB_HTML = r"""<style>
-:root{--bg:#111317;--side:#15181D;--card:#1B1F25;--soft:#15181D;--bd:#2B3038;--tx:#ECEEF1;--dim:#9AA1AB;--acc:#FF7A1A;--accbg:#2A1C11;--ok:#6BD58A;--warn:#F0A318;--bad:#FF8F80}
+:root{--bg:#111317;--side:#15181D;--card:#1B1F25;--bd:#2B3038;--tx:#ECEEF1;--dim:#9AA1AB;--t2:#C9CED6;--acc:#FF7A1A;--accbg:#2A1C11;--ok:#6BD58A;--warn:#F0A318;--bad:#FF8F80;--okbg:#12261A;--okbd:#2E6B3F;--warnbg:#2A2210;--warnbd:#6B4A10;--badbg:#2A1414;--badbd:#6B2A20;--tt:#FFB27A;--ttbd:#7A4518;--to:#8EC3FF;--tobd:#2F5680;--tp:#B5BBC4;--tpbd:#4A505A;--off:#3A3F48;--dotbd:#5A616B;--line:#23272E;--pop:#22262D;--hover:#1F232A;--rbg:#4A1712;--inp:#0E1013;--hi:#FFFFFF;--soft:#15181D;--shadow:rgba(0,0,0,.5);--scrim:rgba(0,0,0,.55)}
+html[data-orca-theme=light]{--bg:#F3F4F6;--side:#FFFFFF;--card:#FFFFFF;--bd:#DCDFE4;--tx:#1B1E23;--dim:#5F6670;--t2:#3B414A;--acc:#EA6A0C;--accbg:#FFEFE2;--ok:#1D8A44;--warn:#9A6200;--bad:#C2372C;--okbg:#E4F5EA;--okbd:#9FD4B2;--warnbg:#FFF4DC;--warnbd:#E5C27C;--badbg:#FDE8E5;--badbd:#EDB4AB;--tt:#B4530A;--ttbd:#F0BC90;--to:#1F6CC0;--tobd:#A3C6EE;--tp:#535A64;--tpbd:#C4C9D0;--off:#C7CCD3;--dotbd:#9BA1A9;--line:#E2E5E9;--pop:#FFFFFF;--hover:#ECEEF2;--rbg:#FDE3DF;--inp:#FFFFFF;--hi:#111418;--soft:#F1F2F5;--shadow:rgba(20,25,35,.18);--scrim:rgba(20,25,35,.35)}
+html,body{background:var(--bg)!important;color:var(--tx)!important;font:14px/1.45 "Segoe UI",Inter,system-ui,sans-serif!important}
+button{background:none;border:0;padding:0;border-radius:0}
+th,td{color:inherit}th{color:var(--dim)!important}td,th{border-bottom:1px solid var(--bd)!important}
+::-webkit-scrollbar-thumb{background:var(--off)!important}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font:14px/1.45 "Segoe UI",Inter,system-ui,sans-serif}
 button{font:inherit;color:inherit}
 .app{display:flex;height:100%}
-nav{width:230px;flex:none;background:var(--side);border-right:1px solid #23272E;padding:16px 10px;display:flex;flex-direction:column;gap:3px;overflow:auto}
+nav{width:230px;flex:none;background:var(--side);border-right:1px solid var(--line);padding:16px 10px;display:flex;flex-direction:column;gap:3px;overflow:auto}
 .brand{display:flex;align-items:center;gap:10px;padding:0 6px 14px}
 .h{font-family:"Bahnschrift","Barlow Condensed","Segoe UI",sans-serif;font-weight:700;letter-spacing:.4px;text-transform:uppercase}
-.nav{display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:10px;color:#C9CED6;cursor:pointer;border:0;background:none;text-align:left;width:100%}
-.nav:hover{background:#1F232A}.nav.on{background:var(--accbg);color:#fff;font-weight:600;box-shadow:inset 3px 0 0 var(--acc)}
-.nav .b{margin-left:auto;font-size:10px;font-weight:700;color:var(--dim);border:1px solid #3A3F48;border-radius:6px;padding:0 6px}
+.nav{display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:10px;color:var(--t2);cursor:pointer;border:0;background:none;text-align:left;width:100%}
+.nav:hover{background:var(--hover)}.nav.on{background:var(--accbg);color:var(--hi);font-weight:600;box-shadow:inset 3px 0 0 var(--acc)}
+.nav .b{margin-left:auto;font-size:10px;font-weight:700;color:var(--dim);border:1px solid var(--off);border-radius:6px;padding:0 6px}
 main{flex:1;overflow:auto;padding:22px 26px;min-width:0}
 .cols{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap}.colm{flex:999 1 520px;min-width:0;display:flex;flex-direction:column;gap:12px}.cola{flex:1 1 300px;max-width:360px;display:flex;flex-direction:column;gap:12px}
 .title{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.title h1{margin:0;font-size:30px}
@@ -924,32 +1152,32 @@ main{flex:1;overflow:auto;padding:22px 26px;min-width:0}
 .lab{font-size:11px;font-weight:600;letter-spacing:1.1px;text-transform:uppercase;color:var(--dim);margin-top:6px}
 .row{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid var(--bd)}.row:last-child{border-bottom:0}
 .row .t{flex:1;min-width:0}.row .d{font-size:12px;color:var(--dim);margin-top:1px}
-.sw{width:40px;height:23px;border-radius:12px;border:0;padding:2px;display:flex;cursor:pointer;flex:none;background:#3A3F48}
-.sw i{width:19px;height:19px;border-radius:10px;background:#fff;display:block}.sw.on{background:var(--acc);justify-content:flex-end}
+.sw{width:40px;height:23px;border-radius:12px;border:0;padding:2px;display:flex;cursor:pointer;flex:none;background:var(--off)}
+.sw i{width:19px;height:19px;border-radius:10px;background:#FFFFFF;display:block}.sw.on{background:var(--acc);justify-content:flex-end}
 .sw:disabled,.seg button:disabled{opacity:.4;cursor:default}
-.seg{display:flex;gap:5px;flex-wrap:wrap}.seg button{border:1px solid var(--bd);background:var(--soft);color:#C9CED6;border-radius:8px;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer}
-.seg button.on{background:var(--accbg);border-color:var(--acc);color:#fff}
-.btn{background:#2B3038;border:0;border-radius:10px;padding:9px 15px;font-weight:600;cursor:pointer}.btn.p{background:var(--acc);color:#111}.btn.r{background:#4A1712;color:var(--bad)}
+.seg{display:flex;gap:5px;flex-wrap:wrap}.seg button{border:1px solid var(--bd);background:var(--soft);color:var(--t2);border-radius:8px;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer}
+.seg button.on{background:var(--accbg);border-color:var(--acc);color:var(--hi)}
+.btn{background:var(--bd);color:var(--tx);border:0;border-radius:10px;padding:9px 15px;font-weight:600;cursor:pointer}.btn.p{background:var(--acc);color:#111}.btn.r{background:var(--rbg);color:var(--bad)}
 .tag{display:inline-block;font-size:10px;font-weight:700;letter-spacing:.5px;border-radius:6px;padding:0 6px;margin-left:7px;vertical-align:1px}
-.tp{color:#B5BBC4;border:1px solid #4A505A}.to{color:#8EC3FF;border:1px solid #2F5680}.tt{color:#FFB27A;border:1px solid #7A4518}
-.nt{color:var(--warn);border:1px solid #6B4A10}
+.tp{color:var(--tp);border:1px solid var(--tpbd)}.to{color:var(--to);border:1px solid var(--tobd)}.tt{color:var(--tt);border:1px solid var(--ttbd)}
+.nt{color:var(--warn);border:1px solid var(--warnbd)}
 .pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;border-radius:20px;padding:4px 11px}
-.pill.ok{background:#12261A;border:1px solid #2E6B3F;color:var(--ok)}.pill.warn{background:#2A2210;border:1px solid #6B4A10;color:var(--warn)}.pill.bad{background:#2A1414;border:1px solid #6B2A20;color:var(--bad)}
+.pill.ok{background:var(--okbg);border:1px solid var(--okbd);color:var(--ok)}.pill.warn{background:var(--warnbg);border:1px solid var(--warnbd);color:var(--warn)}.pill.bad{background:var(--badbg);border:1px solid var(--badbd);color:var(--bad)}
 .grid{display:grid;gap:12px}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g4{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
 .big{font-family:"Bahnschrift","Segoe UI",sans-serif;font-weight:700;font-size:32px;line-height:1.1}.big small{font-size:16px;color:var(--dim)}
 .bar{height:9px;background:var(--bd);border-radius:5px;overflow:hidden}.bar i{display:block;height:100%;background:var(--acc)}
 .slot{background:var(--soft);border:1px solid var(--bd);border-radius:12px;padding:10px 12px;display:flex;gap:10px;align-items:center}
-.slot.on{background:var(--accbg);border-color:var(--acc)}.dot{width:24px;height:24px;border-radius:12px;border:2px solid #5A616B;flex:none}
+.slot.on{background:var(--accbg);border-color:var(--acc)}.dot{width:24px;height:24px;border-radius:12px;border:2px solid var(--dotbd);flex:none}
 .kv{display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:6px 0;border-bottom:1px solid var(--bd)}.kv:last-child{border:0}
-input.n,input.tx{background:#0E1013;border:1px solid var(--bd);border-radius:8px;color:var(--tx);padding:6px 9px;font:inherit;font-size:13px}
+input.n,input.tx{background:var(--inp);border:1px solid var(--bd);border-radius:8px;color:var(--tx);padding:6px 9px;font:inherit;font-size:13px}
 input.n{width:72px;text-align:center}input.n[type=time]{width:110px}input.tx{width:250px}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:8px 6px;border-bottom:1px solid var(--bd)}th{font-size:11px;color:var(--dim);letter-spacing:1px;text-transform:uppercase}
-.soon{border:1px dashed #3A3F48;border-radius:12px;padding:12px;flex:1;min-width:200px}
+.soon{border:1px dashed var(--off);border-radius:12px;padding:12px;flex:1;min-width:200px}
 .center{display:flex;align-items:center;justify-content:center;min-height:100%}
 .chk{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--bd)}
-#toast{position:fixed;right:18px;bottom:18px;max-width:420px;background:#22262D;border:1px solid #3A3F48;border-radius:10px;padding:12px 14px;display:none;box-shadow:0 10px 30px rgba(0,0,0,.5)}
-#ask{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center}
-#ask .in{background:var(--card);border:1px solid #3A3F48;border-radius:14px;padding:20px;width:420px;display:flex;flex-direction:column;gap:12px}
+#toast{position:fixed;right:18px;bottom:18px;max-width:420px;background:var(--pop);border:1px solid var(--off);border-radius:10px;padding:12px 14px;display:none;box-shadow:0 10px 30px var(--shadow)}
+#ask{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center}
+#ask .in{background:var(--card);border:1px solid var(--off);border-radius:14px;padding:20px;width:420px;display:flex;flex-direction:column;gap:12px}
 .hide{display:none!important}
 </style>
 <div class="app">
@@ -957,8 +1185,9 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;p
  <div class="brand"><svg width="38" height="38" viewBox="0 0 64 64" aria-label="WarRig logo"><path d="M32 3l25 14.5v29L32 61 7 46.5v-29z" fill="none" stroke="#FF7A1A" stroke-width="3.5" stroke-linejoin="round"/><path d="M32 11l18 10.5v21L32 53 14 42.5v-21z" fill="#FF7A1A" opacity=".14"/><text x="32" y="40" text-anchor="middle" font-family="Segoe UI,sans-serif" font-weight="800" font-style="italic" font-size="20" fill="#FF7A1A">WR</text></svg>
  <div><div class="h" style="font-size:21px;line-height:1">WarRig</div><div class="sub" id="ver">Plugin</div></div></div>
  <button class="nav on" data-page="overview">Overview</button>
- <button class="nav" data-page="start">Print start</button>
- <button class="nav" data-page="after">Printing &amp; after</button>
+ <button class="nav" data-page="start">Before print</button>
+ <button class="nav" data-page="during">During print</button>
+ <button class="nav" data-page="after">After print</button>
  <button class="nav" data-page="box">Filament &amp; BOX</button>
  <button class="nav" data-page="presets">Presets &amp; night mode</button>
  <button class="nav" data-page="system">System</button>
@@ -970,14 +1199,14 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;p
 <main id="main"></main>
 </div>
 <div id="toast"></div>
-<div id="ask"><div class="in"><div class="h" style="font-size:20px" id="askt"></div><div id="askb" style="color:#C9CED6;font-size:13px"></div><div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" id="askno">Cancel</button><button class="btn p" id="askyes">OK</button></div></div></div>
+<div id="ask"><div class="in"><div class="h" style="font-size:20px" id="askt"></div><div id="askb" style="color:var(--t2);font-size:13px"></div><div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" id="askno">Cancel</button><button class="btn p" id="askyes">OK</button></div></div></div>
 <script>
 (function(){
 var S={plugin:{},printer:null}, page="overview", timer=null, offline=0, askCb=null, pendingSent=false;
 var TP='<span class="tag tp">SET ON PRINTER</span>', TO='<span class="tag to">SET IN ORCA</span>', TT='<span class="tag tt">THIS PRINT ONLY</span>';
 function esc(v){var s=document.createElement('span');s.textContent=(v===undefined||v===null)?'':String(v);return s.innerHTML;}
 function send(o){orca.postMessage(o);}
-function toast(t,bad){var e=document.getElementById('toast');e.innerHTML=(bad?'<b style="color:#FF8F80">':'<b>')+esc(t)+'</b>';e.style.display='block';clearTimeout(e._t);e._t=setTimeout(function(){e.style.display='none';},bad?7000:3500);}
+function toast(t,bad){var e=document.getElementById('toast');e.innerHTML=(bad?'<b style="color:var(--bad)">':'<b>')+esc(t)+'</b>';e.style.display='block';clearTimeout(e._t);e._t=setTimeout(function(){e.style.display='none';},bad?7000:3500);}
 function ask(title,body,cb,yes){document.getElementById('askt').textContent=title;document.getElementById('askb').textContent=body;document.getElementById('askyes').textContent=yes||'OK';askCb=cb;document.getElementById('ask').style.display='flex';}
 document.getElementById('askno').onclick=function(){document.getElementById('ask').style.display='none';askCb=null;};
 document.getElementById('askyes').onclick=function(){document.getElementById('ask').style.display='none';var c=askCb;askCb=null;if(c)c();};
@@ -995,13 +1224,13 @@ function segVar(k,opts){var cur=String(V(k));return '<div class="seg">'+opts.map
 function segPick(k,cur,opts,dis){return '<div class="seg">'+opts.map(function(o){var off=dis&&dis.indexOf(o[0])>=0;return '<button class="'+(o[0]===cur?'on':'')+'" data-var="'+k+'" data-val="'+o[0]+'"'+(off?' disabled':'')+'>'+esc(o[1])+'</button>';}).join('')+'</div>';}
 function mac(){return Number(P().macros||0);}
 function row(t,d,ctrl,tag){return '<div class="row"><div class="t"><div>'+t+(tag===undefined?TP:tag)+'</div>'+(d?'<div class="d">'+d+'</div>':'')+'</div>'+ctrl+'</div>';}
-function legend(){return '<div class="box" style="font-size:12px;color:#9AA1AB;line-height:1.7"><div class="lab" style="margin:0 0 6px">Where each option lives</div><div>'+TP.replace('margin-left:7px','')+'<br>Saved on the printer. Changing it here, on the screen or in Companion changes it everywhere.</div><div style="margin-top:6px">'+TO+'<br>Part of Orca\'s profiles or this file. It goes into the G-code when you slice.</div><div style="margin-top:6px">'+TT+'<br>Picked in the WarRig panel in Prepare and written into the G-code. Used once.</div></div>';}
+function legend(){return '<div class="box" style="font-size:12px;color:var(--dim);line-height:1.7"><div class="lab" style="margin:0 0 6px">Where each option lives</div><div>'+TP.replace('margin-left:7px','')+'<br>Saved on the printer. Changing it here, on the screen or in Companion changes it everywhere.</div><div style="margin-top:6px">'+TO+'<br>Part of Orca\'s profiles or this file. It goes into the G-code when you slice.</div><div style="margin-top:6px">'+TT+'<br>Picked in the WarRig panel in Prepare and written into the G-code. Used once.</div></div>';}
 function head(t,s){return '<div class="title"><h1 class="h">'+t+'</h1><span class="sub">'+(s||'')+'</span></div>';}
 function temp(l,a){if(!a)return '<div class="box"><div class="lab" style="margin:0">'+l+'</div><div class="big">–</div></div>';return '<div class="box"><div class="lab" style="margin:0">'+l+'</div><div class="big">'+a[0]+'°<small> / '+(a[1]||'off')+(a[1]?'°':'')+'</small></div></div>';}
 function mins(v){v=Number(v||0);var h=Math.floor(v/60),m=v%60;return (h<10?'0':'')+h+':'+(m<10?'0':'')+m;}
 function dur(s){s=Number(s||0);var h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?h+' h '+m+' min':m+' min';}
-var VARNAMES={warrig_fastprobe:['Bed mesh',{0:'Stock',1:'Area only',2:'Whole bed'}],warrig_skip_mesh:['Reuse bed mesh: Always'],warrig_smart_mesh:['Reuse bed mesh: If same'],warrig_skip_ztilt:['Z tilt: Skip'],warrig_keep_load:['Keep filament loaded'],warrig_preheat:['Preheat early'],warrig_fast:['Faster print start'],warrig_ztilt_mode:['Z tilt: Before nozzle clean'],warrig_soft_cap:['TPU speed',{0:'Off',50:'50%',70:'70%'}],warrig_fl_smooth:['First layer bed, smooth',{5:'+5 °C',10:'+10 °C'}],warrig_fl_cool:['First layer bed, cool',{5:'+5 °C',10:'+10 °C'}],warrig_fl_textured:['First layer bed, textured',{5:'+5 °C',10:'+10 °C'}],warrig_chamber_pre:['Chamber pre-heat'],warrig_after:['Leave filament in head',{1:'On',2:'Off'}],warrig_runout:['Runout sensor',{0:'Off',1:'On'}],warrig_quiet:['Quiet mode',{1:'70% speed',2:'Silent'}],warrig_fwretract:['Firmware retraction'],warrig_skew_on:['Skew correction'],warrig_plate_pick:['Build plate',{auto:'Auto',smooth:'Smooth',cool:'Cool',textured:'Textured'}]};
-var DEF={warrig_fastprobe:0,warrig_skip_mesh:0,warrig_smart_mesh:0,warrig_skip_ztilt:0,warrig_keep_load:0,warrig_preheat:0,warrig_fast:0,warrig_skip_wipe:0,warrig_ztilt_mode:0,warrig_soft_cap:50,warrig_fl_smooth:0,warrig_fl_cool:0,warrig_fl_textured:0,warrig_chamber_pre:0,warrig_after:2,warrig_runout:1,warrig_quiet:0,warrig_fwretract:0,warrig_skew_on:0,warrig_plate_pick:'auto'};
+var VARNAMES={warrig_fastprobe:['Bed mesh',{0:'Stock',1:'Area only',2:'Whole bed'}],warrig_skip_mesh:['Reuse bed mesh: Always'],warrig_smart_mesh:['Reuse bed mesh: If same'],warrig_skip_ztilt:['Z tilt: Skip'],warrig_keep_load:['Keep filament loaded'],warrig_preheat:['Preheat early'],warrig_fast:['Faster print start'],warrig_ztilt_mode:['Z tilt: Before nozzle clean'],warrig_soft_cap:['TPU speed',{0:'Off',50:'50%',70:'70%'}],warrig_soak:['Heat soak',{5:'5 min',10:'10 min',15:'15 min',20:'20 min',30:'30 min'}],warrig_fl_smooth:['First layer bed, smooth',{5:'+5 °C',10:'+10 °C'}],warrig_fl_cool:['First layer bed, cool',{5:'+5 °C',10:'+10 °C'}],warrig_fl_textured:['First layer bed, textured',{5:'+5 °C',10:'+10 °C'}],warrig_chamber_pre:['Chamber pre-heat'],warrig_after:['Leave filament in head',{1:'On',2:'Off'}],warrig_runout:['Runout sensor',{0:'Off',1:'On'}],warrig_quiet:['Quiet mode',{1:'70% speed',2:'Silent'}],warrig_fwretract:['Firmware retraction'],warrig_skew_on:['Skew correction'],warrig_plate_pick:['Build plate',{auto:'Auto',smooth:'Smooth',cool:'Cool',textured:'Textured'}]};
+var DEF={warrig_soak:0,warrig_fastprobe:0,warrig_skip_mesh:0,warrig_smart_mesh:0,warrig_skip_ztilt:0,warrig_keep_load:0,warrig_preheat:0,warrig_fast:0,warrig_skip_wipe:0,warrig_ztilt_mode:0,warrig_soft_cap:50,warrig_fl_smooth:0,warrig_fl_cool:0,warrig_fl_textured:0,warrig_chamber_pre:0,warrig_after:2,warrig_runout:1,warrig_quiet:0,warrig_fwretract:0,warrig_skew_on:0,warrig_plate_pick:'auto'};
 
 // ---------------------------------------------------------------- pages
 function pOverview(){
@@ -1009,22 +1238,42 @@ function pOverview(){
  h+=head('Overview','')+'';
  var prt=busy();
  h+='<div class="cols"><div class="colm">';
- h+='<div class="box" style="display:flex;gap:16px;align-items:center"><div style="flex:1;display:flex;flex-direction:column;gap:8px"><div class="lab" style="margin:0">'+esc(st.state==='paused'?'Paused':prt?'Printing':st.state==='complete'?'Finished':'Idle')+'</div><div style="font-size:20px;font-weight:700">'+esc(st.file||'No print running')+'</div>'+(prt?'<div class="bar"><i style="width:'+(st.progress||0)+'%"></i></div><div class="sub" style="font-size:13px"><b style="color:#fff">'+(st.progress||0)+'%</b> done'+(st.layers?' · layer <b style="color:#fff">'+(st.layer||0)+'</b> / '+st.layers:'')+' · '+dur(st.duration)+' printing</div>':'')+'</div>'+(prt?'<div style="display:flex;flex-direction:column;gap:8px">'+(st.state==='paused'?'<button class="btn p" data-act="resume">Resume</button>':'<button class="btn" data-act="pause">Pause</button>')+'<button class="btn r" data-act="cancel">Stop</button></div>':'')+'</div>';
+ h+='<div class="box" style="display:flex;gap:16px;align-items:center"><div style="flex:1;display:flex;flex-direction:column;gap:8px"><div class="lab" style="margin:0">'+esc(st.state==='paused'?'Paused':prt?'Printing':st.state==='complete'?'Finished':'Idle')+'</div><div style="font-size:20px;font-weight:700">'+esc(st.file||'No print running')+'</div>'+(prt?'<div class="bar"><i style="width:'+(st.progress||0)+'%"></i></div><div class="sub" style="font-size:13px"><b style="color:var(--hi)">'+(st.progress||0)+'%</b> done'+(st.layers?' · layer <b style="color:var(--hi)">'+(st.layer||0)+'</b> / '+st.layers:'')+' · '+dur(st.duration)+' printing</div>':'')+'</div>'+(prt?'<div style="display:flex;flex-direction:column;gap:8px">'+(st.state==='paused'?'<button class="btn p" data-act="resume">Resume</button>':'<button class="btn" data-act="pause">Pause</button>')+'<button class="btn r" data-act="cancel">Stop</button></div>':'')+'</div>';
+ var obs=(st.objects||[]),prn=st.state==='printing'||st.state==='paused';
+ if(prn&&obs.length){var sp=mac()>=53,pl=st.plate||[0,0,270,270],bw=Math.max(50,pl[2]-pl[0]),bh=Math.max(50,pl[3]-pl[1]),S0=180,sc=(S0-8)/Math.max(bw,bh),any=obs.some(function(o){return o.box;});
+  h+='<div class="box"><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><div class="lab" style="margin:0;flex:1">Objects</div><span class="sub">'+(sp?'Speed: only that object changes. ':'')+'Skip can\'t be undone for this print.</span></div><div style="display:flex;gap:12px;align-items:flex-start">';
+  if(any){h+='<div style="flex:none"><svg width="'+S0+'" height="'+S0+'" style="display:block;background:var(--bg2,#121417);border:1px solid var(--line);border-radius:8px">';
+   for(var g=1;g<8;g++){h+='<line x1="'+(S0*g/8)+'" y1="1" x2="'+(S0*g/8)+'" y2="'+(S0-1)+'" stroke="var(--line)" stroke-opacity=".5"/><line y1="'+(S0*g/8)+'" x1="1" y2="'+(S0*g/8)+'" x2="'+(S0-1)+'" stroke="var(--line)" stroke-opacity=".5"/>';}
+   obs.forEach(function(o,i){if(!o.box)return;var w=Math.max(16,(o.box[2]-o.box[0])*sc),hh=Math.max(16,(o.box[3]-o.box[1])*sc),x=4+(o.box[0]-pl[0])*sc,y=4+(pl[3]-o.box[3])*sc;x=Math.min(Math.max(2,x),S0-2-w);y=Math.min(Math.max(2,y),S0-2-hh);
+    var c=o.skipped?'#4A4F57':o.now?'#3FB950':'#8A909A';h+='<g><rect x="'+x.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+w.toFixed(1)+'" height="'+hh.toFixed(1)+'" rx="4" fill="'+c+'" fill-opacity="'+(o.skipped?'.2':'.28')+'" stroke="'+c+'"/><text x="'+(x+w/2).toFixed(1)+'" y="'+(y+hh/2+4).toFixed(1)+'" text-anchor="middle" font-size="12" font-weight="700" fill="'+(o.skipped?'#6A707A':'currentColor')+'">'+(i+1)+'</text></g>';});
+   h+='</svg><div class="sub" style="margin-top:4px;font-size:11px"><span style="color:#3FB950">■</span> printing now · <span style="color:#6A707A">■</span> skipped</div></div>';}
+  h+='<div style="flex:1;min-width:0">';
+  obs.forEach(function(o,i){h+='<div class="kv" style="align-items:center;gap:8px"><span title="'+(o.now?'printing now':'')+'" style="flex:none;width:20px;height:20px;border-radius:10px;background:'+(o.now?'#3FB950':'var(--line)')+';color:'+(o.now?'#0B0D10':'inherit')+';display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700">'+(i+1)+'</span><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'+(o.skipped?';color:var(--t2)':'')+'">'+esc(o.name)+'</span>'
+   +(o.skipped?'<span class="sub">skipped</span>':(sp?'<div class="seg">'+[100,75,50,30].map(function(v){return '<button class="'+(o.pct===v?'on':'')+'" data-objspeed="'+esc(o.name)+'" data-val="'+v+'">'+v+'%</button>';}).join('')+'</div>':'')+'<button class="btn" data-skipobj="'+esc(o.name)+'" data-num="'+(i+1)+'">Skip</button>')+'</div>';});
+  h+='</div></div></div>';}
+ if(S.printer.swap){var sw=S.printer.swap,sl=function(n){return n===16?'external spool':n>=0?'S'+(n+1):'';},stp={later:'Comes later in the print start',change:'Changing the filament (heating, unloading, loading)',flush:'Flushing the new filament'}[sw.step]||'';
+  h+='<div class="box"><div class="lab" style="margin:0 0 6px">Filament change</div><div style="font-weight:700">'+(sw.from>=0?esc(sl(sw.from))+' → ':'Loading ')+esc(sl(sw.to))+'</div><div class="sub" style="margin-top:4px">'+esc(stp)+'</div></div>';}
+ if(st.bed_wait===1&&st.bed){h+='<div class="box"><div class="lab" style="margin:0 0 6px">Bed cooling</div><div style="font-weight:700">Bed cooling to '+Math.round(st.bed[1]||0)+'° · now '+Math.round(st.bed[0]||0)+'°</div><div class="sub" style="margin-top:4px">The print starts when the bed is down to temperature. To start now, press Skip wait on the printer screen - it keeps cooling while it prints.</div></div>';}
+ if(st.soak_left>0){var sm=Math.floor(st.soak_left/60),ss=st.soak_left%60,pc=st.soak_total>0?Math.round(100*(1-st.soak_left/(st.soak_total))):0;h+='<div class="box"><div class="lab" style="margin:0 0 6px">Heat soak</div><div style="font-weight:700">'+sm+':'+(ss<10?'0':'')+ss+' left · then it prints</div><div class="bar" style="margin-top:8px"><i style="width:'+pc+'%"></i></div></div>';}
  h+='<div class="grid g3">'+temp('Nozzle',st.nozzle)+temp('Bed',st.bed)+temp('Chamber',st.chamber)+'</div>';
  h+=boxChips();
  h+=lastNotice();
  h+='</div><div class="cola">';
  var on=[];for(var k in VARNAMES){var v=V(k);if(v===undefined)continue;if(String(v)!==String(DEF[k])){var n=VARNAMES[k];on.push([n[0],n[1]?(n[1][v]||v):(k==='warrig_chamber_pre'?v+'°':'On')]);}}
- h+='<div class="box"><div class="h" style="font-size:18px;margin-bottom:6px">Changed on the printer</div>'+(on.length?on.map(function(x){return '<div class="kv"><span style="color:#C9CED6">'+esc(x[0])+'</span><b>'+esc(x[1])+'</b></div>';}).join(''):'<div class="sub">Nothing. The printer prints like stock.</div>')+'<button class="btn p" style="width:100%;margin-top:10px" data-go="start">Edit printer options</button></div>';
+ h+='<div class="box"><div class="h" style="font-size:18px;margin-bottom:6px">Changed on the printer</div>'+(on.length?on.map(function(x){return '<div class="kv"><span style="color:var(--t2)">'+esc(x[0])+'</span><b>'+esc(x[1])+'</b></div>';}).join(''):'<div class="sub">Nothing. The printer prints like stock.</div>')+'<button class="btn p" style="width:100%;margin-top:10px" data-go="start">Edit printer options</button></div>';
  var cl=p.clients||{},app=cl.app&&(Date.now()/1000-cl.app.t)<150;
  h+='<div class="box"><div class="lab" style="margin:0 0 4px">Versions</div><div class="kv"><span>WarRig</span><b>'+esc(i.version||'?')+'</b></div><div class="kv"><span>Print macros</span><b>V1 (rev '+esc(p.macros||'?')+')</b></div><div class="kv"><span>Printer firmware</span><b>'+esc(i.fw||'?')+'</b></div><div class="kv"><span>Companion</span><b>'+(app?'online':'not open')+'</b></div></div>';
- h+='<div class="box"><div class="lab" style="margin:0 0 6px">This print</div><div class="sub" style="margin-bottom:8px">Bed mesh, Z tilt, reload, after the print and colour-to-slot for the next print are picked in the WarRig panel in Prepare. They are written into the G-code when you slice.</div><button class="btn" style="width:100%" data-act="open_panel">Open the WarRig panel</button></div>';
+ h+='<div class="box"><div class="lab" style="margin:0 0 6px">This print</div><div class="sub" style="margin-bottom:8px">Bed mesh, Z tilt, reload, after the print and colour-to-slot for the next print are picked in the WarRig panel in Prepare. They are written into the G-code when you slice.</div><button class="btn" style="width:100%" data-act="open_panel">Open the WarRig panel in Prepare</button></div>';
  h+='</div></div>';return h;}
-function grams(i){var g=V('warrig_spool_g'+i);if(g===undefined||g===null||Number(V('warrig_spool_track'))===0)return '';g=Number(g);var lo=g<150;return '<div class="sub" style="'+(lo?'color:#F0A318;font-weight:600':'')+'">'+Math.round(g)+' g left</div>';}
+function grams(i){var g=V('warrig_spool_g'+i);if(g===undefined||g===null||Number(V('warrig_spool_track'))===0)return '';g=Number(g);var lo=g<150;return '<div class="sub" style="'+(lo?'color:var(--warn);font-weight:600':'')+'">'+Math.round(g)+' g left</div>';}
+function extSlot(){var b=P().box||{},e=(b.slots||[]).filter(function(s){return s.slot===16;})[0]||null,v=P().vars||{};
+ var inHead=String(v.last_load_slot||'')==='slot16'&&b.head!==0;
+ return {s:e,head:inHead,txt:inHead?'Loaded':e&&e.material?'On the side holder':'Not set'};}
+function extChip(){var x=extSlot(),s=x.s||{};return '<div class="slot'+(x.head?' on':'')+'"><span class="dot" style="background:'+esc(s.color||'#333')+'"></span><div style="min-width:0"><div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="'+esc(s.code||'')+'">EXT · '+esc(s.name||s.material||'—')+'</div><div class="sub" style="'+(x.head?'color:var(--tt)':'')+'">'+x.txt+'</div>'+(x.s?grams(16):'')+'</div></div>';}
 function boxChips(){var b=P().box||{};var sl=(b.slots||[]).filter(function(s){return s.slot<16;});
  var h='<div class="box"><div style="display:flex;align-items:center;gap:10px"><div class="lab" style="margin:0">BOX</div><div style="flex:1"></div><span class="sub">'+(b.head===1?'Head sensor: filament':b.head===0?'Head sensor: empty':'')+(b.dry_left?' · drying '+esc(b.dry_mat)+', '+b.dry_left+' min left':'')+'</span></div>';
- if(!sl.length)return h+'<div class="sub" style="padding:8px 0">No BOX connected.</div></div>';
- h+='<div class="grid g4" style="margin-top:10px">'+sl.map(function(s){var on=s.slot===b.loaded;return '<div class="slot'+(on?' on':'')+'"><span class="dot" style="background:'+esc(s.color||'#333')+'"></span><div style="min-width:0"><div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="'+esc(s.code||'')+'">S'+(s.slot+1)+' · '+esc(s.name||s.material||'—')+'</div><div class="sub" style="'+(on?'color:#FFB27A':'')+'">'+(s.state===2?'Loaded':s.state===1?'In the box':'Empty')+'</div>'+grams(s.slot)+'</div></div>';}).join('')+'</div></div>';return h;}
+ if(!sl.length)return h+'<div class="sub" style="padding:8px 0">No BOX connected.</div><div class="grid g4" style="margin-top:6px">'+extChip()+'</div></div>';
+ h+='<div class="grid g4" style="margin-top:10px">'+sl.map(function(s){var on=s.slot===b.loaded;return '<div class="slot'+(on?' on':'')+'"><span class="dot" style="background:'+esc(s.color||'#333')+'"></span><div style="min-width:0"><div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="'+esc(s.code||'')+'">S'+(s.slot+1)+' · '+esc(s.name||s.material||'—')+'</div><div class="sub" style="'+(on?'color:var(--tt)':'')+'">'+(s.state===2?'Loaded':s.state===1?'In the box':'Empty')+'</div>'+grams(s.slot)+'</div></div>';}).join('')+extChip()+'</div></div>';return h;}
 function lastNotice(){var lp=S.plugin.last_print||{},h='';
  if(S.plugin.expect)h+='<div class="box"><div class="lab" style="margin:0 0 6px">Last print</div><span class="pill warn">Sent · waiting for the print to start</span></div>';
  else if(lp.t){var u=lp.used||{},c=lp.chosen,nm=String(lp.file||'print').replace(/\.gcode(\.3mf)?$/i,'');
@@ -1036,7 +1285,7 @@ function lastNotice(){var lp=S.plugin.last_print||{},h='';
   h+='<div class="box"><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><div class="lab" style="margin:0;flex:1">Last print</div>'+(!lp.from_orca?'<span class="pill ok">Started on the printer</span>':lp.diffs&&lp.diffs.length?'<span class="pill warn">Not quite as set</span>':'<span class="pill ok">Applied</span>')+'</div>';
   h+='<div style="font-weight:700;margin-bottom:4px">'+esc(nm)+'</div>';
   h+='<div class="kv sub"><span style="flex:1">&nbsp;</span><span style="width:140px">You set</span><span style="width:190px">Printer used</span></div>';
-  rows.forEach(function(r){h+='<div class="kv"><span style="flex:1;color:#C9CED6">'+r[0]+'</span><span style="width:140px">'+r[1]+'</span><b style="width:190px">'+esc(r[2])+'</b></div>';});
+  rows.forEach(function(r){h+='<div class="kv"><span style="flex:1;color:var(--t2)">'+r[0]+'</span><span style="width:140px">'+r[1]+'</span><b style="width:190px">'+esc(r[2])+'</b></div>';});
   (lp.diffs||[]).forEach(function(x){h+='<div class="sub" style="color:var(--warn);margin-top:4px">'+esc(x)+'</div>';});
   h+='<div class="sub" style="margin-top:6px">Started '+new Date(lp.t*1000).toLocaleString([], {weekday:'short',hour:'2-digit',minute:'2-digit'})+(lp.rev?' · macros rev '+esc(lp.rev):'')+'</div></div>';}
  var a=P().ack||{},lr=S.plugin.last_request||{};
@@ -1044,9 +1293,11 @@ function lastNotice(){var lp=S.plugin.last_print||{},h='';
   h+='<div class="box"><div class="lab" style="margin:0 0 6px">Colour-to-slot</div>'+(mine?(a.result==='applied'?'<span class="pill ok">Applied</span>':'<span class="pill bad">Refused: '+esc(a.reason||'')+'</span>'):'<span class="pill warn">Waiting for the printer</span>')+'</div>';}
  return h;}
 var MODES=['Stock','Quick','Fastest','Custom'];
-function pStart(){var d=busy(),h=head('Print start','Printer defaults for every print. Off = like stock.');
+function pStart(){var d=busy(),h=head('Before print','Printer defaults for every print. Off = like stock.');
  var sm=Number(V('warrig_start_mode')||0);
  h+='<div class="cols"><div class="colm"><div class="lab">Start mode</div><div class="card">';
+ var lo=Number(((S.printer.conf||{}).lights_off)||0),qu=Number(V('warrig_quiet')||0),pre=Number(V('warrig_preheat')||0),su=(sm===0&&!qu&&!pre&&!lo)?'A - Standard':(sm===1&&pre&&!qu&&!lo)?'B - Fast':(sm===0&&qu===1&&lo&&!pre)?'C - Quiet':'Your own settings';
+ h+=row('Setup','Picked in the setup wizard on the printer. A: every print starts the full way. B: shorter print start for everyday PLA and PETG. C: slower and quieter, for prints at night.','<b>'+esc(su)+'</b>','');
  h+=row('Start mode on the printer','Stock, Quick and Fastest are picked on the printer screen (Settings &gt; Print options), because Quick and Fastest can restart Klipper. Changing a switch below makes it Custom.','<b>'+esc(MODES[sm]||'Stock')+'</b>','');
  h+='</div><div class="lab">Bed &amp; levelling</div><div class="card">';
  h+=row('Build plate','Auto uses the plate picked in Orca. Any other choice wins over the file.',segVar('warrig_plate_pick',[['auto','Auto'],['smooth','Smooth'],['textured','Textured'],['cool','Cool']]));
@@ -1055,31 +1306,37 @@ function pStart(){var d=busy(),h=head('Print start','Printer defaults for every 
  h+=row('Reuse bed mesh','No: probes the bed every print (stock). If same: same plate, bed and print area - reuses it. Always: never probes, uses the saved mesh.',segPick('warrig_reuse_mesh',ru,[[0,'No'],[1,'If same'],[2,'Always']]));
  h+=row('Z tilt','Every print levels the gantry (stock). Before nozzle clean: every print, one homing less. Skip: never, only when you run it.',segPick('warrig_ztilt',zt,[[0,'Every print'],[1,'Before nozzle clean'],[2,'Skip']],mac()&&mac()<36?[1]:null));
  h+=row('Faster probing moves',build()&&build()<62?'Needs a newer WarRig on the printer':'Probe points 250 mm/s, Z tilt 300 mm/s (stock 100 / 150). Restarts Klipper (about 30 s), asks first.',swConf('tw_moves',0,d||(build()&&build()<62)));
- h+=row('Skew correction',V('warrig_skew_measured')?'Loads the measured skew at every print start':'Measure it first on the printer: Toolbox > Tuning > Skew correction',swVar('warrig_skew_on',!V('warrig_skew_measured')&&Number(V('warrig_skew_on'))!==1));
- h+='</div><div class="lab">Filament, heating &amp; speed</div><div class="card">';
- h+=row('Keep filament loaded','Skips the reload and flush when the right slot is already in the head',swVar('warrig_keep_load'));
+ h+='</div><div class="lab">Filament &amp; heating</div><div class="card">';
+ if(build()>=117){var kh=Number(V('warrig_keep_load'))===1;h+=row('Keep filament in head','On: stays in the head between prints, no reload. Off: back to the tube after a print, reloads at the next (stock).',sw(kh,'data-var="warrig_keephead" data-val="'+(kh?0:1)+'"'));}
+ else h+=row('Keep filament loaded','Skips the reload and flush when the right slot is already in the head',swVar('warrig_keep_load'));
  var fs=Number(V('warrig_fast'))===1;
  h+=row('Faster print start','Quicker heating and homing, and no nozzle wipe when nothing was loaded. Off = factory timings.',sw(fs,'data-var="warrig_faststart" data-val="'+(fs?0:1)+'"'));
  h+=row('Preheat early','Heats the bed while the Start print page is open on the screen',swVar('warrig_preheat'));
- h+=row('Chamber pre-heat','For beds of 90 °C and more when the file asks for no chamber heat',segVar('warrig_chamber_pre',[[0,'Off'],[45,'45°'],[50,'50°'],[55,'55°'],[60,'60°']]));
+ h+=row('Heat soak',mac()&&mac()<44?'Needs the newest WarRig print macros':'Waits with a hot chamber before probing - only prints that heat the chamber (ABS, ASA, PC, PA). Off = prints as soon as it is hot (stock).',segVar('warrig_soak',[[0,'Off'],[5,'5 min'],[10,'10'],[15,'15'],[20,'20'],[30,'30']]));
  h+='</div></div><div class="cola">'+legend();
  h+='<div class="box"><div class="h" style="font-size:17px">Plate Z offsets'+TP+'</div><div class="sub" style="margin:2px 0 6px">Added to the saved Z offset for that plate, in mm.</div>';
  ['smooth','textured','cool'].forEach(function(k){var v=Number(V('warrig_pz_'+k)||0);h+='<div class="kv" style="align-items:center"><span style="text-transform:capitalize">'+k+'</span><input class="n" type="number" step="0.005" min="-0.5" max="0.5" value="'+v.toFixed(3)+'" data-pz="'+k+'"></div><div class="kv" style="align-items:center"><span class="sub">First layer bed</span>'+segVar('warrig_fl_'+k,[[0,'+0'],[5,'+5 °C'],[10,'+10 °C']])+'</div>';});
  h+='</div><button class="btn" data-act="stock"'+(d?' disabled':'')+'>Turn everything off (like stock)</button>';
  h+='</div></div>';return h;}
-function pAfter(){var h=head('Printing &amp; after','Printer defaults. Off = like stock.');
+function pDuring(){var h=head('During print','Printer defaults. Off = like stock.');
  h+='<div class="cols"><div class="colm"><div class="lab">While printing</div><div class="card">';
  h+=row('Quiet mode','70% speed: slower, with softer corners. Silent: 70% and quiet X/Y motors (print macros revision 42 - test it first).',segPick('warrig_quiet',Number(V('warrig_quiet')||0),[[0,'Off'],[1,'70% speed'],[2,'Silent']],mac()&&mac()<42?[2]:null));
  h+=row('Runout sensor','The toolhead sensor pauses the print when filament runs out',swVar('warrig_runout'));
  h+=row('Power-loss resume','Saves the position every 10 s; after a power cut the screen offers to resume',swConf('plr',1));
  h+=row('Firmware retraction','Retraction tuned on the printer. Orca\'s printer profile must use firmware retraction (G10/G11).',swVar('warrig_fwretract'));
  h+=row('TPU speed','TPU, TPE and PEBA slow down by themselves. Off = the slicer\'s speed.',segVar('warrig_soft_cap',[[50,'50%'],[70,'70%'],[0,'Off']]));
- h+='</div><div class="lab">When the print finishes</div><div class="card">';
- var lh=Number(V('warrig_after'))===1;
- h+=row('Leave filament in head','Off = back to the tube (stock)',sw(lh,'data-var="warrig_after" data-val="'+(lh?2:1)+'"'));
- h+=row('Light off after print','Turns the chamber light off',swConf('lights_off',0));
+ h+=row('Skew correction',V('warrig_skew_measured')?'Loads the measured skew at every print start':'Measure it first on the printer: Toolbox > Tuning > Skew correction',swVar('warrig_skew_on',!V('warrig_skew_measured')&&Number(V('warrig_skew_on'))!==1));
  h+=row('Timelapse',hasC('timelapse')||build()>=58?'The printer\'s own timelapse, for every print':'Needs a newer WarRig on the printer',swConf('timelapse',0,build()&&build()<58));
+ h+=row('Chamber pre-heat','For beds of 90 °C and more when the file asks for no chamber heat',segVar('warrig_chamber_pre',[[0,'Off'],[45,'45°'],[50,'50°'],[55,'55°'],[60,'60°']]));
  h+='</div><div class="lab">Input shaper'+TP+'</div>'+shaperBox();
+ h+='</div><div class="cola">'+legend()+'</div></div>';return h;}
+function pAfter(){var h=head('After print','Printer defaults. Off = like stock.');
+ h+='<div class="cols"><div class="colm"><div class="lab">When the print finishes</div><div class="card">';
+ var lh=Number(V('warrig_after'))===1;
+ if(build()>=117){var kh2=Number(V('warrig_keep_load'))===1;h+=row('Keep filament in head','On: stays in the head between prints, no reload. Off: back to the tube (stock). Same switch as in Before print.',sw(kh2,'data-var="warrig_keephead" data-val="'+(kh2?0:1)+'"'));}
+ else h+=row('Leave filament in head','Off = back to the tube (stock)',sw(lh,'data-var="warrig_after" data-val="'+(lh?2:1)+'"'));
+ h+=row('Light off after print','Turns the chamber light off',swConf('lights_off',0));
+ h+='</div>';
  h+='</div><div class="cola">'+legend()+'</div></div>';return h;}
 function shaperBox(){var sh=P().shaper||{},x=sh.x||['',0],y=sh.y||['',0],have=Number(x[1])>0||Number(y[1])>0;
  function ax(l,a){return '<div class="box" style="flex:1;min-width:140px"><div class="lab" style="margin:0">'+l+'</div><div class="big" style="font-size:24px">'+(Number(a[1])>0?esc(String(a[0]).toUpperCase())+' · '+Number(a[1]).toFixed(1)+' Hz':'–')+'</div></div>';}
@@ -1095,10 +1352,10 @@ function pAir(){var f=P().fans||{},st=P().status||{},m=Number(C('air_mode',0)),o
  h+='</div><div class="cola">'+legend()+'<div class="box sub">Picking a mode sends the same commands as the printer screen. Fan speeds during a print still come from Orca\'s filament cooling settings.</div></div></div>';return h;}
 function pBox(){var b=P().box||{},h=head('Filament &amp; BOX','Live from the printer');
  h+='<div class="cols"><div class="colm">'+boxChips();
- var f=S.plugin.filaments||[],sl=(b.slots||[]).filter(function(s){return s.slot<16;});
+ var f=S.plugin.filaments||[],sl=(b.slots||[]).filter(function(s){return s.slot<16||(s.slot===16&&s.material);});
  h+='<div class="box"><div class="h" style="font-size:18px">Match to Orca filaments</div><div class="sub" style="margin:2px 0 8px">Pick the filaments in Prepare. The slot for each colour can be sent with the print from the WarRig panel.</div><table><tr><th>Orca filament</th><th>Best BOX match</th><th>Status</th></tr>';
- f.forEach(function(x,i){var best=null;sl.forEach(function(s){if(s.state<1)return;var st=String(s.type||s.material||'').toUpperCase(),sm=st&&String(x.type||'').toUpperCase()===st;var sc=(s.color||'').toUpperCase()===(x.color||'').toUpperCase();var score=(sm?2:0)+(sc?1:0);if(score&&(!best||score>best.score))best={s:s,score:score};});
-  h+='<tr><td><span class="dot" style="display:inline-block;width:12px;height:12px;vertical-align:-1px;border-width:1px;background:'+esc(x.color)+'"></span> '+(i+1)+' · '+esc(x.name)+'</td><td>'+(best?'S'+(best.s.slot+1)+' · '+esc(best.s.name||best.s.material):'—')+'</td><td>'+(!best?'<span style="color:#FFB27A;font-weight:600">Not in the BOX</span>':best.score===3?'<span style="color:#6BD58A;font-weight:600">Matches</span>':'<span style="color:#FFB27A;font-weight:600">'+(best.score===2?'Colour differs':'Material differs')+'</span>')+'</td></tr>';});
+ f.forEach(function(x,i){var best=null;sl.forEach(function(s){if(s.state<1&&s.slot!==16)return;var st=String(s.type||s.material||'').toUpperCase(),sm=st&&String(x.type||'').toUpperCase()===st;var sc=(s.color||'').toUpperCase()===(x.color||'').toUpperCase();var score=(sm?2:0)+(sc?1:0);if(score&&(!best||score>best.score))best={s:s,score:score};});
+  h+='<tr><td><span class="dot" style="display:inline-block;width:12px;height:12px;vertical-align:-1px;border-width:1px;background:'+esc(x.color)+'"></span> '+(i+1)+' · '+esc(x.name)+'</td><td>'+(best?(best.s.slot===16?'EXT':'S'+(best.s.slot+1))+' · '+esc(best.s.name||best.s.material):'—')+'</td><td>'+(!best?'<span style="color:var(--tt);font-weight:600">Not in the BOX</span>':best.score===3?'<span style="color:var(--ok);font-weight:600">Matches</span>':'<span style="color:var(--tt);font-weight:600">'+(best.score===2?'Colour differs':'Material differs')+'</span>')+'</td></tr>';});
  if(!f.length)h+='<tr><td colspan="3" class="sub">Open Prepare once so the plugin can see your filaments.</td></tr>';
  h+='</table></div><div class="lab">Options</div><div class="card">'+row('Turn spools while drying','Only runs with every slot unloaded',swConf('dry_roll',0))
  +row('Track spool weight','Keeps the grams left on each spool: set it once on the printer (Filament &gt; Edit slot), then every print takes off what it used',swVar('warrig_spool_track'))
@@ -1121,6 +1378,7 @@ function pSystem(){var d=busy(),h=head('System','Changed only while the printer 
  h+=row('Small system log','Caps the log at 50 MB (stock 500 MB). Older log entries are deleted. On by default.',swConf('tw_log',build()>=59?1:0,d));
  h+=row('Wi-Fi always awake','Wi-Fi power save off. On by default.',swConf('tw_wifi',build()>=59?1:0,d));
  h+=row('Klipper priority','Klipper runs ahead of the other programs',swConf('tw_klip',0,d));
+ if(build()>=116){var bf=Number(C('tw_fan',0));bf=bf<=0?0:bf===1?40:bf<=30?25:bf<=50?40:60;h+=row('Board fan','Stock: full speed whenever the Z motors are on, so always. Quiet: lower when idle, full when the nozzle, bed or chamber heats or the extruder runs. Restarts Klipper (about 30 s), asks first.','<div class="seg">'+[[0,'Stock'],[25,'25%'],[40,'40%'],[60,'60%']].map(function(o){return '<button class="'+(bf===o[0]?'on':'')+'" data-boardfan="'+o[0]+'"'+(d?' disabled':'')+'>'+o[1]+'</button>';}).join('')+'</div>');}
  h+=row('Motor tuning (TMC)','X and Y drivers, restarts Klipper (about 30 s)',swConf('tw_tmc',0,d));
  h+=row("Maker's cloud link off",build()&&build()<58?'Needs a newer WarRig on the printer':'Stops the maker\'s own remote link. WarRig Companion, the slicer and Tailscale keep working.',swConf('tw_tun',0,d||(build()&&build()<58)));
  h+='</div><div class="lab">Printer sounds</div><div class="card">';
@@ -1133,31 +1391,47 @@ function pSystem(){var d=busy(),h=head('System','Changed only while the printer 
  h+=row('Back up after changes','Config backup on the printer',swConf('bk_auto',0));
  h+=row('Copy backups to USB','',swConf('bk_usb',0));
  h+=row('Screen brightness','Applied at the next printer start','<input class="n" type="number" min="5" max="100" value="'+esc(C('brightness',100))+'" data-confnum="brightness">');
- h+='</div></div><div class="cola">'+legend()+'<div class="box sub">'+(d?'<b style="color:#FFB27A">A print is running, so these are locked.</b> ':'')+'The printer won\'t change these while printing and switches them back.</div></div></div>';return h;}
+ h+='</div></div><div class="cola">'+legend()+'<div class="box sub">'+(d?'<b style="color:var(--tt)">A print is running, so these are locked.</b> ':'')+'The printer won\'t change these while printing and switches them back.</div></div></div>';return h;}
+function codeBox(){return '<span style="display:flex;gap:6px;flex-wrap:wrap"><input class="tx" id="acode" value="" placeholder="WR-4TC7" style="width:110px;text-transform:uppercase"><button class="btn p" data-act="paircode">Enter</button></span>';}
 function pSettings(){var pl=S.plugin,h=head('Plugin settings','');
  h+='<div class="cols"><div class="colm"><div class="lab">Printer</div><div class="card">';
  h+=row('Printer address','Moonraker on your home network, or a WarRig Link','<span style="display:flex;gap:6px;flex-wrap:wrap"><input class="tx" id="host" value="'+esc(pl.host_text||'')+'" placeholder="192.168.0.66"><button class="btn" data-act="orcahost">Use Orca\'s</button><button class="btn p" data-act="savehost">Save</button></span>','');
+ h+=row('Access code',(P().auth?'<b style="color:var(--warn)">'+esc(P().error||'')+'</b> ':'')+'Only if the access code is on (printer: Settings &gt; Network &gt; Access code). Also fills in OrcaSlicer\'s API Key box.',codeBox()+(pl.has_key&&!P().auth?' <span class="pill ok">Paired</span>':''),'');
  h+=row('Moonraker API key','Only if your printer needs one','<span style="display:flex;gap:6px"><input class="tx" id="apikey" type="password" value="" placeholder="'+(pl.has_key?'saved':'none')+'"><button class="btn" data-act="savekey">Save</button></span>','');
  h+='</div><div class="lab">OrcaSlicer</div><div class="card">';
- h+=row('Set up OrcaSlicer for WarRig','Puts WarRig\'s start G-code and the WR plate in the printer profile, and turns on the WarRig step and object labels in the process profile. Save both profiles afterwards.','<button class="btn p" data-act="setup">Set up</button>','');
- var c=pl.checks||{};h+=row('Printer profile start G-code',c.start?'WarRig start G-code is in "'+esc(c.printer)+'"':'Not set up yet',c.start?'<span class="pill ok">OK</span>':'<span class="pill warn">Missing</span>','');
- h+=row('WarRig step in the process profile',c.step?'Prime line and print options are added when you slice':'Not set up yet',c.step?'<span class="pill ok">OK</span>':'<span class="pill warn">Missing</span>','');
- h+=row('Object labels','Skip object and the print-area bed mesh need them',c.labels?'<span class="pill ok">On</span>':'<span class="pill warn">Off</span>','');
+ h+=row('Set up OrcaSlicer for WarRig','Puts WarRig\'s start G-code and the WR plate in the printer profile, and turns on the WarRig step and object labels in the process profile. Your own profiles are saved straight away.','<button class="btn p" data-act="setup">Set up</button>','');
+ var c=pl.checks||{};
+ function st(on,saved,okTxt){if(!on)return '<span class="pill warn">Missing</span>';if(saved===false)return '<span class="pill warn">Not saved</span>';return '<span class="pill ok">'+okTxt+'</span>';}
+ function sd(on,saved,txt){return on&&saved===false?txt+'. Not saved yet: save the profile in OrcaSlicer or press Set up again, or it goes when OrcaSlicer restarts.':txt;}
+ h+=row('Printer profile start G-code',c.start?sd(true,c.start_saved,'WarRig start G-code is in "'+esc(c.printer)+'"'):'Not set up yet',st(c.start,c.start_saved,'OK'),'');
+ h+=row('WarRig step in the process profile',c.step?sd(true,c.step_saved,'This print\'s choices and the read-back are added when you slice'):'Not set up yet',st(c.step,c.step_saved,'OK'),'');
+ h+=row('Object labels',sd(c.labels,c.labels_saved,'Skip object and the print-area bed mesh need them'),c.labels?st(true,c.labels_saved,'On'):'<span class="pill warn">Off</span>','');
  h+='</div><div class="lab">Plugin</div><div class="card">';
  h+=row('Show notices','After slicing and when the printer answers',sw(pl.notices,'data-plugin="notices" data-val="'+(pl.notices?0:1)+'"'),'');
+ var u=pl.upd||{},ut;
+ if(u.installed)ut='<span class="pill ok">'+esc(u.installed)+' installed</span>';
+ else if(u.newer)ut='<button class="btn p" data-act="update_now">Update to '+esc(u.latest)+'</button>';
+ else ut='<button class="btn" data-act="update_check">Check now</button>';
+ var ud=u.installed?'Restart OrcaSlicer to use the new version.':u.error?esc(u.error):u.newer?'A newer WarRig plugin is on GitHub. It downloads, checks the file and keeps your settings; it starts after a restart.':(u.checked?'Plugin '+esc(pl.version)+' is the newest. Last checked '+new Date(u.checked*1000).toLocaleString([], {weekday:'short',hour:'2-digit',minute:'2-digit'})+'.':'Plugin '+esc(pl.version)+'.');
+ h+=row('Plugin updates',ud,ut,'');
+ h+=row('Check for updates','Once a day, from the WarRig plugin\'s GitHub releases. Asks before installing.',sw(pl.updates,'data-plugin="updates" data-val="'+(pl.updates?0:1)+'"'),'');
  h+='</div></div><div class="cola"><div class="box" style="text-align:center"><svg width="64" height="64" viewBox="0 0 64 64"><path d="M32 3l25 14.5v29L32 61 7 46.5v-29z" fill="none" stroke="#FF7A1A" stroke-width="3.5" stroke-linejoin="round"/><text x="32" y="40" text-anchor="middle" font-family="Segoe UI,sans-serif" font-weight="800" font-style="italic" font-size="20" fill="#FF7A1A">WR</text></svg><div class="h" style="font-size:20px">WarRig for OrcaSlicer</div><div class="sub">Plugin '+esc(pl.version)+' · WarRig Link api 2<br>Needs OrcaSlicer 2.5 or newer</div></div><div class="box sub">Home network only. OrcaSlicer asks once to let the plugin reach your printer; after changing the address, restart OrcaSlicer.</div></div></div>';return h;}
 function pNotWarrig(){var p=P(),e=p.ok===false;
- return '<div class="center"><div class="box" style="width:540px;padding:26px;display:flex;flex-direction:column;gap:12px"><div class="h" style="font-size:28px">'+(S.plugin.host?(e?'Can\'t reach the printer':'This printer isn\'t running WarRig'):'Welcome to WarRig')+'</div><div style="color:#C9CED6">'+(S.plugin.host?(e?esc(p.error||'')+' WarRig options are locked and your G-code is left as Orca makes it.':'WarRig options stay locked, and your G-code is sent exactly as OrcaSlicer makes it.'):'Add your printer\'s address to start.')+'</div>'+
- (S.plugin.host?'<div class="chk">'+(e?'✗':'✓')+' Printer at '+esc(S.plugin.host_text)+'</div><div class="chk">'+(e?'–':'✓')+' Moonraker answering</div><div class="chk">'+(e?'–':'✗')+' WarRig on the printer</div>':'')+
- '<div style="display:flex;gap:8px;flex-wrap:wrap"><input class="tx" id="host" value="'+esc(S.plugin.host_text||'')+'" placeholder="192.168.0.66 or warrig://link…"><button class="btn" data-act="orcahost">Use Orca\'s</button><button class="btn p" data-act="savehost">Save</button><button class="btn" data-act="poll">Check again</button></div>'+(S.plugin.restart?'<div class="pill warn">Restart OrcaSlicer once so the plugin may reach this address.</div>':'')+'</div></div>';}
-var PAGES={overview:pOverview,start:pStart,after:pAfter,box:pBox,presets:pPresets,system:pSystem,air:pAir,settings:pSettings};
-function render(){var p=P(),m=document.getElementById('main');
+ return '<div class="center"><div class="box" style="width:540px;padding:26px;display:flex;flex-direction:column;gap:12px"><div class="h" style="font-size:28px">'+(S.plugin.host?(e?'Can\'t reach the printer':p.stock_screen?'The printer is on the stock screen':'This printer isn\'t running WarRig'):'Welcome to WarRig')+'</div><div style="color:var(--t2)">'+(S.plugin.host?(e?esc(p.error||'')+' WarRig options are locked and your G-code is left as Orca makes it.':(p.stock_screen?'WarRig is switched off on the printer, so WarRig options are locked and your G-code is sent exactly as OrcaSlicer makes it. Switch WarRig back on at the printer to unlock them (it can take up to 3 minutes to show here).':'WarRig options stay locked, and your G-code is sent exactly as OrcaSlicer makes it.')):'Type your printer\'s address (on the printer: Settings &gt; Network) and press Save, then restart OrcaSlicer once. Or add it in OrcaSlicer (Wi-Fi icon next to the printer, Octo/Klipper) and restart: the plugin finds it there.')+'</div>'+
+ (S.plugin.host?'<div class="chk">'+(e?'✗':'✓')+' Printer at '+esc(S.plugin.host_text)+'</div><div class="chk">'+(e?'–':'✓')+' Moonraker answering</div><div class="chk">'+(e?'–':'✗')+(p.stock_screen?' WarRig screen running (stock screen is on)':' WarRig on the printer')+'</div>':'')+
+ '<div style="display:flex;gap:8px;flex-wrap:wrap"><input class="tx" id="host" value="'+esc(S.plugin.host_text||'')+'" placeholder="192.168.0.66 or warrig://link…"><button class="btn" data-act="orcahost">Use Orca\'s</button><button class="btn p" data-act="savehost">Save</button><button class="btn" data-act="poll">Check again</button></div>'+(S.plugin.restart?'<div class="pill warn">Restart OrcaSlicer once so the plugin may reach this address.</div>':'')+(p.auth?'<div style="color:var(--t2)">Access code (printer: Settings &gt; Network)</div>'+codeBox():'')+'</div></div>';}
+var PAGES={overview:pOverview,start:pStart,during:pDuring,after:pAfter,box:pBox,presets:pPresets,system:pSystem,air:pAir,settings:pSettings};
+var lastErr="";function jserr(e){var t=String(e&&e.stack||e);if(t===lastErr)return;lastErr=t;try{send({cmd:"jserr",msg:t});}catch(x){}}
+window.addEventListener("error",function(ev){jserr(ev.error||ev.message);});
+function render(){try{render0();}catch(e){jserr(e);}}
+function render0(){var p=P(),m=document.getElementById('main');
  document.getElementById('ver').textContent='Plugin '+(S.plugin.version||'');
  var sy=document.getElementById('sync'),ss=document.getElementById('syncsub');
  if(!S.plugin.host){sy.textContent='No printer yet';ss.textContent='';}
- else if(p.ok===false){sy.innerHTML='<span style="color:#F0A318">Printer offline</span>';ss.textContent=p.error||'';}
- else if(!p.warrig){sy.innerHTML='<span style="color:#F0A318">Not on WarRig</span>';ss.textContent='Options locked';}
- else{sy.innerHTML='<span style="color:#6BD58A">Synced</span>';ss.textContent='WarRig '+esc((p.info||{}).version||'V1.0')+' · '+new Date().toLocaleTimeString();}
+ else if(p.ok===false&&p.error==='Not checked yet.'){sy.innerHTML='<span style="color:var(--dim)">Connecting…</span>';ss.textContent='';}
+ else if(p.ok===false){sy.innerHTML='<span style="color:var(--warn)">Printer offline</span>';ss.textContent=p.error||'';}
+ else if(!p.warrig){sy.innerHTML='<span style="color:var(--warn)">'+(p.stock_screen?'Stock screen':'Not on WarRig')+'</span>';ss.textContent='Options locked';}
+ else{sy.innerHTML='<span style="color:var(--ok)">Synced</span>';ss.textContent='WarRig '+esc((p.info||{}).version||'V1.0')+' · '+new Date().toLocaleTimeString();}
  var locked=!p.warrig||!p.api_ok;
  var navs=document.querySelectorAll('.nav[data-page]');for(var i=0;i<navs.length;i++)navs[i].classList.toggle('on',navs[i].getAttribute('data-page')===page);
  var keep=document.activeElement&&document.activeElement.tagName==='INPUT'&&m.contains(document.activeElement);
@@ -1169,6 +1443,9 @@ document.addEventListener('click',function(e){var b=e.target.closest('button,[da
  var pg=b.getAttribute('data-page');if(pg){page=pg;render();document.getElementById('main').scrollTop=0;return;}
  var go=b.getAttribute('data-go');if(go){page=go;render();return;}
  var v=b.getAttribute('data-var');if(v!==null){var val=b.getAttribute('data-val');send({cmd:'set_var',name:v,value:val});return;}
+ var bfn=b.getAttribute('data-boardfan');if(bfn!==null){var bv=Number(bfn);if(bv===Number(C('tw_fan',0)))return;ask('Save the board fan setting?','Klipper reads it only when it starts, so it restarts (about 30 seconds). If it does not come back, the setting goes back at once.',function(){send({cmd:'set_conf',key:'tw_fan',value:bv});},'Save');return;}
+ var skn=b.getAttribute('data-skipobj');if(skn!==null){ask('Skip '+b.getAttribute('data-num')+' · '+skn+'?','The other objects carry on. Can\'t be undone for this print.',function(){send({cmd:'skip_obj',name:skn});},'Skip');return;}
+ var osn=b.getAttribute('data-objspeed');if(osn!==null){send({cmd:'obj_speed',name:osn,pct:Number(b.getAttribute('data-val'))});return;}
  var c=b.getAttribute('data-conf');if(c!==null){var cv=Number(b.getAttribute('data-val'));if(c==='tw_log'&&cv===1){ask('Small system log','Older log entries on the printer are deleted. Turn it on?',function(){send({cmd:'set_conf',key:c,value:cv});},'Turn on');return;}if(c==='tw_moves'){ask(cv===1?'Faster probing moves?':'Faster probing moves off?',cv===1?'The head moves between the probe points at 250 mm/s (stock 100), Z tilt at 300 mm/s (stock 150), and Z homing backs off 5 mm before its second touch (stock 10). Klipper restarts (about 30 seconds); if it does not come back the change is undone.':'Bed mesh and Z tilt travel go back to the stock speeds. Klipper restarts (about 30 seconds).',function(){send({cmd:'set_conf',key:c,value:cv});},cv===1?'Switch on':'Switch off');return;}send({cmd:'set_conf',key:c,value:cv});return;}
  var ar=b.getAttribute('data-air');if(ar!==null){send({cmd:'set_air',mode:Number(ar)});return;}
  var po=b.getAttribute('data-polar');if(po!==null){send({cmd:'set_polar',value:Number(po)});return;}
@@ -1176,29 +1453,38 @@ document.addEventListener('click',function(e){var b=e.target.closest('button,[da
  var a=b.getAttribute('data-act');if(!a)return;
  if(a==='cancel'){ask('Stop the print?','The print is cancelled and can\'t be resumed.',function(){ask('Really stop?','Last chance: stop the print now.',function(){send({cmd:'cancel'});},'Stop print');},'Stop');return;}
  if(a==='stock'){ask('Everything like stock?','Every WarRig print option on the printer goes back to how the stock printer does it.',function(){send({cmd:'all_stock'});},'Turn off');return;}
+ if(a==='update_now'){ask('Update the WarRig plugin?','It downloads the new version from GitHub, checks it and keeps your settings. It starts the next time you open OrcaSlicer.',function(){send({cmd:'update_now'});},'Update');return;}
  if(a==='savehost'){send({cmd:'save_host',host:document.getElementById('host').value});return;}
+ if(a==='paircode'){send({cmd:'pair_code',code:document.getElementById('acode').value,orca:1});return;}
  if(a==='savekey'){send({cmd:'save_key',key:document.getElementById('apikey').value});return;}
- if(a==='setup'){ask('Set up OrcaSlicer for WarRig','The printer profile gets WarRig\'s start G-code and the WR build plate. The process profile gets the WarRig step and object labels. Your profiles show as changed; save them afterwards.',function(){send({cmd:'setup'});},'Set up');return;}
+ if(a==='setup'){ask('Set up OrcaSlicer for WarRig','The printer profile gets WarRig\'s start G-code and the WR build plate. The process profile gets the WarRig step and object labels. Your own profiles are saved straight away; a built-in profile has to be saved as your own first.',function(){send({cmd:'setup'});},'Set up');return;}
  send({cmd:a});});
 document.addEventListener('change',function(e){var t=e.target;
  if(t.hasAttribute('data-pz')){send({cmd:'set_var',name:'warrig_pz_'+t.getAttribute('data-pz'),value:t.value});t.blur();return;}
  if(t.hasAttribute('data-confnum')){send({cmd:'set_conf',key:t.getAttribute('data-confnum'),value:Number(t.value)});t.blur();return;}
  if(t.hasAttribute('data-conftime')){var p=t.value.split(':');send({cmd:'set_conf',key:t.getAttribute('data-conftime'),value:Number(p[0])*60+Number(p[1]||0)});t.blur();return;}});
+var lastJ='',pending=false;
 orca.onMessage(function(m){if(!m)return;
- if(m.type==='state'){S=m.data;offline=(S.printer&&S.printer.ok===false)?offline+1:0;render();schedule();}
- else if(m.type==='result'){if(m.msg)toast(m.msg,!m.ok);send({cmd:'poll'});}});
-function schedule(){clearTimeout(timer);var ms=offline?Math.min(30000,5000*offline):3000;timer=setTimeout(function(){if(document.visibilityState==='hidden'){schedule();return;}send({cmd:'poll'});},ms);}
+ if(m.type==='state'){var j=JSON.stringify(m.data,function(k,v){return k==='t'?undefined:v;});offline=(m.data.printer&&m.data.printer.ok===false)?offline+1:0;S=m.data;
+  if(j!==lastJ||pending){var a=document.activeElement;if(a&&a.tagName==='INPUT'&&a.type!=='checkbox'&&a.id&&a.value)pending=true;else{lastJ=j;pending=false;render();}}schedule();}
+ else if(m.type==='result'){if(m.msg)toast(m.msg,!m.ok);setTimeout(function(){send({cmd:'poll'});},700);}});
+function schedule(){clearTimeout(timer);var st=(P().status||{}).state||'';var ms=offline?Math.min(30000,5000*offline):(st==='printing'?2500:4000);if(P().error==='Not checked yet.')ms=600;timer=setTimeout(function(){if(document.visibilityState==='hidden'){schedule();return;}send({cmd:'poll'});},ms);}
 document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')send({cmd:'poll'});});
 send({cmd:'poll'});
 })();
 </script>
 """
 PANEL_HTML = r"""<style>
-:root{--bd:#2B3038;--tx:#ECEEF1;--dim:#9AA1AB;--acc:#FF7A1A;--accbg:#2A1C11}
+:root{--bg:#111317;--side:#15181D;--card:#1B1F25;--bd:#2B3038;--tx:#ECEEF1;--dim:#9AA1AB;--t2:#C9CED6;--acc:#FF7A1A;--accbg:#2A1C11;--ok:#6BD58A;--warn:#F0A318;--bad:#FF8F80;--okbg:#12261A;--okbd:#2E6B3F;--warnbg:#2A2210;--warnbd:#6B4A10;--badbg:#2A1414;--badbd:#6B2A20;--tt:#FFB27A;--ttbd:#7A4518;--to:#8EC3FF;--tobd:#2F5680;--tp:#B5BBC4;--tpbd:#4A505A;--off:#3A3F48;--dotbd:#5A616B;--line:#23272E;--pop:#22262D;--hover:#1F232A;--rbg:#4A1712;--inp:#0E1013;--hi:#FFFFFF;--soft:#15181D;--shadow:rgba(0,0,0,.5);--scrim:rgba(0,0,0,.55)}
+html[data-orca-theme=light]{--bg:#F3F4F6;--side:#FFFFFF;--card:#FFFFFF;--bd:#DCDFE4;--tx:#1B1E23;--dim:#5F6670;--t2:#3B414A;--acc:#EA6A0C;--accbg:#FFEFE2;--ok:#1D8A44;--warn:#9A6200;--bad:#C2372C;--okbg:#E4F5EA;--okbd:#9FD4B2;--warnbg:#FFF4DC;--warnbd:#E5C27C;--badbg:#FDE8E5;--badbd:#EDB4AB;--tt:#B4530A;--ttbd:#F0BC90;--to:#1F6CC0;--tobd:#A3C6EE;--tp:#535A64;--tpbd:#C4C9D0;--off:#C7CCD3;--dotbd:#9BA1A9;--line:#E2E5E9;--pop:#FFFFFF;--hover:#ECEEF2;--rbg:#FDE3DF;--inp:#FFFFFF;--hi:#111418;--soft:#F1F2F5;--shadow:rgba(20,25,35,.18);--scrim:rgba(20,25,35,.35)}
+html,body{background:var(--side)!important;color:var(--tx)!important;font:13px/1.45 "Segoe UI",Inter,system-ui,sans-serif!important}
+button{background:none;border:0;padding:0;border-radius:0}
+th,td{color:inherit}th{color:var(--dim)!important}td,th{border-bottom:1px solid var(--bd)!important}
+::-webkit-scrollbar-thumb{background:var(--off)!important}
 *{box-sizing:border-box}
-html,body{margin:0;background:#15181D;color:var(--tx);font:13px/1.45 "Segoe UI",Inter,system-ui,sans-serif}
+html,body{margin:0;background:var(--side);color:var(--tx);font:13px/1.45 "Segoe UI",Inter,system-ui,sans-serif}
 button{font:inherit;color:inherit}
-.top{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid #23272E}
+.top{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line)}
 .h{font-family:"Bahnschrift","Barlow Condensed","Segoe UI",sans-serif;font-weight:700;letter-spacing:.4px;text-transform:uppercase}
 .wrap{padding:4px 14px 14px}
 .lab{font-size:11px;font-weight:600;letter-spacing:1.1px;text-transform:uppercase;color:var(--dim);margin-top:10px}
@@ -1206,22 +1492,22 @@ button{font:inherit;color:inherit}
 .rt{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .d{font-size:11px;color:var(--dim)}
 .tag{display:inline-block;font-size:9.5px;font-weight:700;letter-spacing:.5px;border-radius:6px;padding:0 5px;margin-left:6px;vertical-align:1px}
-.to{color:#8EC3FF;border:1px solid #2F5680}.tt{color:#FFB27A;border:1px solid #7A4518}
-.seg{display:flex;gap:4px;flex-wrap:wrap}.seg button{border:1px solid var(--bd);background:#1B1F25;color:#C9CED6;border-radius:7px;padding:4px 8px;font-size:11px;font-weight:600;cursor:pointer}
-.seg button.on{background:var(--accbg);border-color:var(--acc);color:#fff}
-.sw{width:38px;height:22px;border-radius:11px;border:0;padding:2px;display:flex;cursor:pointer;background:#3A3F48;flex:none}.sw i{width:18px;height:18px;border-radius:9px;background:#fff;display:block}.sw.on{background:var(--acc);justify-content:flex-end}
-select{background:#1B1F25;border:1px solid var(--bd);color:var(--tx);border-radius:7px;padding:3px 6px;font:inherit;font-size:12px}
-.dot{display:inline-block;width:11px;height:11px;border-radius:6px;border:1px solid #5A616B;vertical-align:-1px;margin-right:4px}
+.to{color:var(--to);border:1px solid var(--tobd)}.tt{color:var(--tt);border:1px solid var(--ttbd)}
+.seg{display:flex;gap:4px;flex-wrap:wrap}.seg button{border:1px solid var(--bd);background:var(--card);color:var(--t2);border-radius:7px;padding:4px 8px;font-size:11px;font-weight:600;cursor:pointer}
+.seg button.on{background:var(--accbg);border-color:var(--acc);color:var(--hi)}
+.sw{width:38px;height:22px;border-radius:11px;border:0;padding:2px;display:flex;cursor:pointer;background:var(--off);flex:none}.sw i{width:18px;height:18px;border-radius:9px;background:#FFFFFF;display:block}.sw.on{background:var(--acc);justify-content:flex-end}
+select{background:var(--card);border:1px solid var(--bd);color:var(--tx);border-radius:7px;padding:3px 6px;font:inherit;font-size:12px}
+.dot{display:inline-block;width:11px;height:11px;border-radius:6px;border:1px solid var(--dotbd);vertical-align:-1px;margin-right:4px}
 .pill{display:inline-block;font-size:11px;font-weight:700;border-radius:20px;padding:3px 10px}
-.ok{background:#12261A;border:1px solid #2E6B3F;color:#6BD58A}.warn{background:#2A2210;border:1px solid #6B4A10;color:#F0A318}.bad{background:#2A1414;border:1px solid #6B2A20;color:#FF8F80}
+.ok{background:var(--okbg);border:1px solid var(--okbd);color:var(--ok)}.warn{background:var(--warnbg);border:1px solid var(--warnbd);color:var(--warn)}.bad{background:var(--badbg);border:1px solid var(--badbd);color:var(--bad)}
 .note{font-size:11px;color:var(--dim);line-height:1.5;margin-top:10px}
-.lock{padding:18px 14px;color:#C9CED6}
-.sum{background:#1B1F25;border:1px solid #FF7A1A55;border-radius:10px;padding:10px 12px;margin-top:10px}
-.sh{font-size:11px;font-weight:700;letter-spacing:1.1px;color:#FF7A1A;margin-bottom:4px}
+.lock{padding:18px 14px;color:var(--t2)}
+.sum{background:var(--card);border:1px solid #FF7A1A55;border-radius:10px;padding:10px 12px;margin-top:10px}
+.sh{font-size:11px;font-weight:700;letter-spacing:1.1px;color:var(--acc);margin-bottom:4px}
 .kv2{display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:3px 0}.kv2 b{font-weight:600;text-align:right}
 .src{font-style:normal;font-size:9px;font-weight:700;border-radius:5px;padding:0 4px;margin-left:5px;vertical-align:1px}
-.src.f{color:#FFB27A;border:1px solid #7A4518}.src.s{color:#B5BBC4;border:1px solid #4A505A}.src.p{color:#8EC3FF;border:1px solid #2F5680}
-.dl{font-size:11px;color:#F0A318;margin-top:3px}
+.src.f{color:var(--tt);border:1px solid var(--ttbd)}.src.s{color:var(--tp);border:1px solid var(--tpbd)}.src.p{color:var(--to);border:1px solid var(--tobd)}
+.dl{font-size:11px;color:var(--warn);margin-top:3px}
 </style>
 <div class="top"><svg width="28" height="28" viewBox="0 0 64 64"><path d="M32 3l25 14.5v29L32 61 7 46.5v-29z" fill="none" stroke="#FF7A1A" stroke-width="3.5" stroke-linejoin="round"/><text x="32" y="40" text-anchor="middle" font-family="Segoe UI,sans-serif" font-weight="800" font-style="italic" font-size="20" fill="#FF7A1A">WR</text></svg>
 <div style="flex:1"><div class="h" style="font-size:17px;line-height:1">WarRig · this print</div><div class="d" id="who">Connecting…</div></div></div>
@@ -1233,11 +1519,16 @@ var TO='<span class="tag to">SET IN ORCA</span>',TT='<span class="tag tt">THIS P
 function esc(v){var s=document.createElement('span');s.textContent=(v===undefined||v===null)?'':String(v);return s.innerHTML;}
 function send(o){orca.postMessage(o);}
 function seg(key,opts,cur){return '<div class="seg">'+opts.map(function(o){var on=String(o[0])===String(cur);return '<button class="'+(on?'on':'')+'" data-one="'+key+'" data-val="'+o[0]+'">'+o[1]+'</button>';}).join('')+'</div>';}
-function render(){var b=document.getElementById('body'),w=document.getElementById('who');if(!S)return;var p=S.printer||{},pl=S.plugin||{};
+var lastErr="";function jserr(e){var t=String(e&&e.stack||e);if(t===lastErr)return;lastErr=t;try{send({cmd:"jserr",msg:t});}catch(x){}}
+window.addEventListener("error",function(ev){jserr(ev.error||ev.message);});
+function render(){try{render0();}catch(e){jserr(e);}}
+function render0(){var b=document.getElementById('body'),w=document.getElementById('who');if(!S)return;var p=S.printer||{},pl=S.plugin||{};
  if(!pl.host){w.textContent='No printer yet';b.innerHTML='<div class="lock">Add your printer in the WarRig tab &gt; Plugin settings.</div>';return;}
- if(p.ok===false){w.innerHTML='<span style="color:#F0A318">Printer offline</span>';}
- else if(!p.warrig){w.innerHTML='<span style="color:#F0A318">Not on WarRig</span>';b.innerHTML='<div class="lock">This printer isn\'t running WarRig. Your G-code is left exactly as OrcaSlicer makes it.</div>';return;}
- else w.innerHTML='<span style="color:#6BD58A">'+esc(pl.host_text)+' · '+esc((p.info||{}).version||'WarRig')+' · unlocked</span>';
+ if(p.ok===false&&p.auth){w.innerHTML='<span style="color:var(--warn)">Access code needed</span>';b.innerHTML='<div class="lock">'+esc(p.error||'')+' WarRig tab &gt; Plugin settings &gt; Access code.</div>';return;}
+ if(p.ok===false){w.innerHTML='<span style="color:var(--warn)">Printer offline</span>';}
+ else if(!p.warrig&&p.stock_screen){w.innerHTML='<span style="color:var(--warn)">Stock screen</span>';b.innerHTML='<div class="lock">The printer is on the stock screen, so WarRig options are locked. Your G-code is left exactly as OrcaSlicer makes it.</div>';return;}
+ else if(!p.warrig){w.innerHTML='<span style="color:var(--warn)">Not on WarRig</span>';b.innerHTML='<div class="lock">This printer isn\'t running WarRig. Your G-code is left exactly as OrcaSlicer makes it.</div>';return;}
+ else w.innerHTML='<span style="color:var(--ok)">'+esc(pl.host_text)+' · '+esc((p.info||{}).version||'WarRig')+' · unlocked</span>';
  var one=pl.one||{},h='<div class="wrap">';
  var v=p.vars||{},F='<i class="src f">FILE</i>',PR='<i class="src s">PRINTER</i>',SC='<i class="src p">SCREEN</i>',OR='<i class="src f">ORCA</i>';
  function pick(k,a,b){var x=one[k];return (x===null||x===undefined)?b+PR:a[x]+F;}
@@ -1260,7 +1551,7 @@ function render(){var b=document.getElementById('body'),w=document.getElementByI
  h+='<div class="r"><div>After the print'+TT+'</div>'+seg('after',[['','Printer'],[1,'Leave in head'],[2,'Back to tube']],one.after===null||one.after===undefined?'':one.after)+'</div>';
  var sl=((p.box||{}).slots||[]).filter(function(s){return s.slot<16&&s.state>=1;}),f=pl.filaments||[],map=pl.slot_map||{};
  if(sl.length&&f.length){h+='<div class="r"><div>Colour → BOX slot'+TT+'</div>';
-  f.forEach(function(x,i){var cur=map[String(i)];h+='<div class="rt"><span><span class="dot" style="background:'+esc(x.color)+'"></span>'+(i+1)+' · '+esc(x.name)+'</span><select data-tool="'+i+'"><option value="">Printer</option>'+sl.map(function(s){return '<option value="'+s.slot+'"'+(String(cur)===String(s.slot)?' selected':'')+'>S'+(s.slot+1)+' · '+esc(s.name||s.material)+(v['warrig_spool_g'+s.slot]!=null&&Number(v.warrig_spool_track)!==0?' · '+Math.round(Number(v['warrig_spool_g'+s.slot]))+' g':'')+'</option>';}).join('')+'</select></div>';});
+  f.forEach(function(x,i){var cur=map[String(i)];h+='<div class="rt"><span><span class="dot" style="background:'+esc(x.color)+'"></span>'+(i+1)+' · '+esc(x.name)+'</span><select data-tool="'+i+'"><option value="">'+(Number(p.macros||0)>=55&&i>=Math.min(16,Number((p.vars||{}).box_count||0)*4)?'External spool (EXT)':Number(p.macros||0)>=50?'Same number (S'+(i+1)+')':'Printer')+'</option>'+sl.map(function(s){return '<option value="'+s.slot+'"'+(String(cur)===String(s.slot)?' selected':'')+'>S'+(s.slot+1)+' · '+esc(s.name||s.material)+(v['warrig_spool_g'+s.slot]!=null&&Number(v.warrig_spool_track)!==0?' · '+Math.round(Number(v['warrig_spool_g'+s.slot]))+' g':'')+'</option>';}).join('')+'</select></div>';});
   h+='</div>';}
  var lp=pl.last_print||{};
  if(pl.expect){h+='<div class="lab">Last print</div><div style="margin-top:6px"><span class="pill warn">Waiting for the print to start</span></div>';}
@@ -1271,14 +1562,15 @@ function render(){var b=document.getElementById('body'),w=document.getElementByI
  var lr=pl.last_request||{},a=p.ack||{};
  if(lr.id&&lr.map&&Object.keys(lr.map).length){h+='<div style="margin-top:6px">'+(a.id===lr.id?(a.result==='applied'?'<span class="pill ok">Colour-to-slot applied</span>':'<span class="pill bad">Colour-to-slot refused: '+esc(a.reason||'')+'</span>'):'<span class="pill warn">Colour-to-slot waiting</span>')+'</div>';}
  if(pl.notice){h+='<div style="margin-top:10px"><span class="pill warn">'+esc(pl.notice)+'</span></div>';}
- h+='<div class="note">"Printer" = the WarRig setting. Choices here go into the G-code when you slice. They reset after Orca sends a print to the printer; an exported file keeps them until you change them. Colour-to-slot is sent with Orca\'s Print button only.</div></div>';
+ h+='<div class="note">"Printer" = the WarRig setting. Choices here go into the G-code when you slice. They reset after Orca sends a print to the printer; an exported file keeps them until you change them. Colour → BOX slot: filament 1 prints from S1, 2 from S2 and so on unless you pick a slot.</div></div>';
  b.innerHTML=h;}
 document.addEventListener('click',function(e){var t=e.target.closest('button');if(!t)return;
  if(t.hasAttribute('data-prime')){send({cmd:'set_prime',value:Number(t.getAttribute('data-prime'))});return;}
  if(t.hasAttribute('data-one')){var v=t.getAttribute('data-val');send({cmd:'set_one',key:t.getAttribute('data-one'),value:v===''?null:Number(v)});return;}});
 document.addEventListener('change',function(e){var t=e.target;if(t.hasAttribute('data-tool')){send({cmd:'set_map',tool:t.getAttribute('data-tool'),slot:t.value===''?null:Number(t.value)});}});
-orca.onMessage(function(m){if(m&&m.type==='state'){S=m.data;render();clearTimeout(timer);timer=setTimeout(function(){send({cmd:'poll'});},(S.printer&&S.printer.ok===false)?20000:5000);}
- else if(m&&m.type==='result'){send({cmd:'poll'});}});
+var lastJ='';
+orca.onMessage(function(m){if(m&&m.type==='state'){var j=JSON.stringify(m.data,function(k,v){return k==='t'?undefined:v;});if(j!==lastJ){lastJ=j;S=m.data;render();}clearTimeout(timer);timer=setTimeout(function(){send({cmd:'poll'});},(S.printer&&S.printer.error==='Not checked yet.')?600:(S.printer&&S.printer.ok===false)?20000:5000);}
+ else if(m&&m.type==='result'){setTimeout(function(){send({cmd:'poll'});},700);}});
 send({cmd:'poll'});
 })();
 </script>
@@ -1305,7 +1597,28 @@ def _plugin_dir():
         return os.path.join(os.path.expanduser("~"), "WarRigOrca")
 
 
+def _data_dir():
+    """OrcaSlicer's own folder (the one holding orca_plugins and user)."""
+    parts = os.path.abspath(_plugin_dir()).split(os.sep)
+    if "orca_plugins" in parts:
+        return os.sep.join(parts[:parts.index("orca_plugins")])
+    return ""
+
+
 STATE_PATH = os.path.join(_plugin_dir(), "warrig_state.json")
+LOG_PATH = os.path.join(_plugin_dir(), "warrig_log.txt")
+
+
+def dlog(text):
+    """A short log next to the plugin, for working out problems (kept under 200 KB)."""
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 200000:
+            os.replace(LOG_PATH, LOG_PATH + ".old")
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s [%s] %s\n" % (time.strftime("%H:%M:%S"), threading.current_thread().name, text))
+    except Exception:
+        pass
+USER_DIR = os.path.join(_data_dir(), "user") if _data_dir() else ""
 TEXTURE_PATH = os.path.join(_plugin_dir(), "warrig_plate.png")
 
 
@@ -1344,7 +1657,13 @@ class Runtime:
     def __init__(self):
         self.lock = threading.RLock()
         self.state = StateFile(STATE_PATH)
-        self.declared = normalize_host(self.state.data.get("host", ""))[1]   # origin granted at load
+        # printer addresses OrcaSlicer let the plugin reach at load: the saved one and every one it has used
+        self.profile_hosts = orca_profile_hosts()
+        self.declared = set(o for o in [normalize_host(self.state.data.get("host", ""))[1]] +
+                            list(self.state.data.get("known_hosts") or []) +
+                            [x[1] for x in self.profile_hosts] if o)
+        self._orca_t = 0.0
+        self._asked = set()
         self._rig = None
         self._rig_key = None
         self.last = {"ok": False, "error": "Not checked yet."}
@@ -1352,6 +1671,16 @@ class Runtime:
         self.panel = None
         self.notified = set()
         self._rb_t = 0.0
+        # The printer is read on a background thread so OrcaSlicer never waits on the network.
+        self._wake = threading.Event()
+        self._threaded = False
+        self._started = False
+        self._seen_t = 0.0
+        self._busy = False
+        self._queue = []               # notices made on the worker, shown from the UI thread
+        self._save_pending = False
+        self._update_now = False
+        self._update_check = False
 
     # ---- printer -------------------------------------------------------------------------------
     def rig(self):
@@ -1365,47 +1694,269 @@ class Runtime:
         return self._rig
 
     def poll(self, max_age=1.0):
-        with self.lock:
-            if time.time() - self.last_t < max_age:
-                return self.last
+        """UI thread. Returns the newest snapshot straight away; the worker does the reading."""
+        self._seen_t = time.time()
+        self._polls = getattr(self, "_polls", 0) + 1
+        if self._polls in (1, 2, 5) or self._polls % 100 == 0:
+            dlog("page asked %d times; printer %s" % (self._polls, "OK" if (self.last or {}).get("ok") else (self.last or {}).get("error")))
+        if time.time() - self._orca_t > 5:
+            self._orca_t = time.time()
+            self._follow_orca()
+        self._start_worker()
+        if self._threaded:
+            if time.time() - self.last_t >= max_age:
+                self._wake.set()
+        elif time.time() - self.last_t >= max(max_age, 3.0):
+            self._refresh()                 # no worker thread allowed: read here, at most every 3 s
+        self._flush()
+        self._notices()
+        return self.last
+
+    def _ask_access(self, origin):
+        """UI thread: lets OrcaSlicer ask the person, there and then, to allow a new printer address, so
+        no restart is needed. A request to the bare address (no port or path) is what OrcaSlicer stores
+        as 'this printer, any port', the same as the addresses allowed at start-up."""
+        if not origin or origin in self.declared:
+            return True
+        if origin in self._asked:
+            return False                        # asked once this session and refused: don't ask again
+        self._asked.add(origin)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(origin, method="HEAD"), timeout=1.5):
+                pass
+        except PermissionError:
+            dlog("access to %s refused" % origin)
+            return False
+        except Exception as e:                  # allowed; the printer just doesn't answer on that port
+            if "permission" in str(e).lower() or "denied" in str(e).lower():
+                dlog("access to %s refused (%s)" % (origin, e))
+                return False
+        self.declared.add(origin)
+        dlog("access to %s allowed" % origin)
+        return True
+
+    def _follow_orca(self):
+        """UI thread: use the printer address of the printer selected in OrcaSlicer, so picking another
+        printer there (or changing its address) is followed without typing it in."""
+        d = self.state.data
+        h, origin = normalize_host(orca_print_host())
+        if (not h or not is_home_network(h)) and not d.get("host") and len(self.profile_hosts) == 1:
+            h, origin = self.profile_hosts[0]       # first run: the only printer address in OrcaSlicer's profiles
+        if not h or not is_home_network(h):
+            return
+        known = list(d.get("known_hosts") or [])
+        old = normalize_host(d.get("host", ""))[1]
+        for o in (old, origin):                  # remember both, so switching back needs no restart
+            if o and o not in known:
+                known = (known + [o])[-12:]
+        if known != list(d.get("known_hosts") or []):
+            d["known_hosts"] = known
+            self.state.save()
+        if (d.get("host_auto", 1) or not d.get("host")) and h != d.get("host"):
+            self._ask_access(origin)
+            d["host"] = h
+            d["host_auto"] = 1
+            d["cache"] = {}                    # a different printer: forget the last one's details
+            self._rig = None
+            self.last = {"ok": False, "error": "Not checked yet."}
+            self.last_t = 0.0
+            self.state.save()
+            self._wake.set()
+
+    def _start_worker(self):
+        if self._started:
+            return
+        self._started = True
+        try:
+            threading.Thread(target=self._work, name="WarRig link", daemon=True).start()
+            self._threaded = True
+            dlog("worker thread asked for")
+        except Exception:
+            self._threaded = False
+
+    def _work(self):
+        t0 = time.time()
+        dlog("worker started, plugin %s" % PLUGIN_VERSION)
+        while True:
+            if time.time() - t0 > 15 or self._update_now or self._update_check:   # let OrcaSlicer finish starting
+                try:
+                    self._updates()
+                except Exception:
+                    pass
+            # read the printer more often while it prints, less when idle, and back off while it's offline
+            last = self.last or {}
+            if last.get("ok") is False and last.get("error") != "Not checked yet.":
+                gap = 15.0
+            elif self._is_printing(last):
+                gap = 2.5
+            else:
+                gap = 4.0
+            self._wake.wait(gap)
+            self._wake.clear()
+            if time.time() - self._seen_t > 20:
+                continue                    # no WarRig page open: don't talk to the printer
+            try:
+                self._refresh()
+            except Exception:
+                import traceback
+                dlog("refresh failed: " + traceback.format_exc())
+
+    @staticmethod
+    def _is_printing(snap):
+        st = snap.get("state")
+        if st is None:
+            st = ((snap.get("status") or {}).get("print_stats") or {}).get("state")
+        return st in ("printing", "paused")
+
+    def _refresh(self):
+        if self._busy:
+            return
+        self._busy = True
+        try:
             r = self.rig()
-            if r is None and not self.state.data.get("asked_orca"):
-                # first run: take the printer address from the selected Orca printer profile
-                self.state.data["asked_orca"] = 1
-                h, _ = normalize_host(orca_print_host())
-                if h and is_home_network(h):
-                    self.state.data["host"] = h
-                self.state.save()
-                r = self.rig()
             if r is None:
-                self.last = {"ok": False, "error": "No printer address yet."}
-            elif normalize_host(self.state.data["host"])[1] != self.declared:
+                snap = {"ok": False, "error": "No printer address yet."}
+            elif normalize_host(self.state.data["host"])[1] not in self.declared:
                 # OrcaSlicer only lets the plugin reach the address it was given at start-up
-                self.last = {"ok": False, "error": "Restart OrcaSlicer once so the plugin may reach this printer."}
+                snap = {"ok": False, "error": "Restart OrcaSlicer once so the plugin may reach this printer."}
             else:
                 try:
-                    self.last = r.refresh(full=True)
-                    self._cache(self.last)
-                    if self.last.get("warrig"):
+                    snap = r.refresh(full=True)
+                    st = snap.get("status") or {}
+                    # a filament change during the print start (before the first layer), like Home on the screen
+                    if snap.get("warrig") and st.get("state") == "printing" and not st.get("layer") and \
+                            (snap.get("macros") or 0) >= 54:
+                        try:
+                            snap["swap"] = r.swap_state()
+                        except LinkError:
+                            pass
+                    self._cache(snap)
+                    if snap.get("warrig"):
+                        self.last = snap
                         self._readback(r)
+                except AuthError as e:
+                    snap = {"ok": False, "error": str(e), "auth": True}
                 except LinkError as e:
-                    self.last = {"ok": False, "error": str(e)}
+                    snap = {"ok": False, "error": str(e)}
+                except Exception as e:             # never leave the page on "Not checked yet"
+                    import traceback
+                    dlog("read failed: " + traceback.format_exc())
+                    snap = {"ok": False, "error": "The plugin couldn't read the printer (%s: %s)." % (type(e).__name__, e)}
+            if snap.get("ok") is not (self.last or {}).get("ok") or snap.get("error") != (self.last or {}).get("error"):
+                dlog("printer: %s" % ("read OK" if snap.get("ok") else snap.get("error")))
+            self.last = snap
             self.last_t = time.time()
-            self._notices()
-            return self.last
+        finally:
+            self._busy = False
+
+    def _updates(self):
+        """Worker thread: checks GitHub once a day (or when asked) and installs when the person said so."""
+        d = self.state.data
+        now = time.time()
+        if self._update_now:
+            self._update_now = False
+            self._install_update()
+            return
+        if not (self._update_check or (d.get("updates", 1) and now - float(d.get("upd_checked") or 0) > UPDATE_EVERY)):
+            return
+        manual = self._update_check
+        self._update_check = False
+        d["upd_checked"] = int(now)
+        try:
+            rel = latest_release()
+            d["upd_latest"] = rel
+            d["upd_error"] = ""
+        except Exception as e:
+            d["upd_error"] = "Couldn't check for updates: %s" % e
+            self._save_later()
+            return
+        self._save_later()
+        newer = _vtuple(rel["version"]) > _vtuple(PLUGIN_VERSION)
+        if newer and rel["asset"] and (manual or d.get("upd_notified") != rel["version"]):
+            d["upd_notified"] = rel["version"]
+            self._save_later()
+            self._notify_update(rel["version"])
+        elif manual and not newer:
+            self._queue.append(("WarRig plugin %s is the newest." % PLUGIN_VERSION, False))
+
+    def _notify_update(self, version):
+        if not self.state.data.get("notices", 1):
+            return
+        try:
+            L = orca.host.ui.NotificationLevel
+            orca.host.ui.push_notification(L.RegularNotificationLevel,
+                                           "WarRig plugin %s is available." % version, "Update now",
+                                           lambda: (self.update_now(), True)[1])
+        except Exception:
+            self._queue.append(("WarRig plugin %s is available: WarRig tab > Plugin settings > Update now." % version, False))
+
+    def update_now(self):
+        """UI thread: the person asked to install; the worker downloads it."""
+        self._update_now = True
+        self._wake.set()
+
+    def _install_update(self):
+        d = self.state.data
+        rel = d.get("upd_latest") or {}
+        if not rel.get("asset") or not _vtuple(rel.get("version")) or _vtuple(rel["version"]) <= _vtuple(PLUGIN_VERSION):
+            return
+        try:
+            import io
+            import zipfile
+            data = _http_get(rel["asset"], accept="application/octet-stream")
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                names = [n for n in z.namelist() if n.replace("\\", "/").lower().endswith("warrig/warrig.py")]
+                if not names:
+                    raise ValueError("the zip has no WarRig/warrig.py")
+                text = z.read(names[0]).decode("utf-8")
+            check_update_file(text, rel["version"])
+            path = os.path.join(_plugin_dir(), "warrig.py")
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    old = f.read()
+                with open(path + ".previous", "w", encoding="utf-8", newline="") as f:
+                    f.write(old)                       # the version before, in case it needs going back
+            except OSError:
+                pass
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            d["upd_installed"] = rel["version"]
+            d["upd_error"] = ""
+            self._save_later()
+            self._queue.append(("WarRig plugin %s is installed. Restart OrcaSlicer to use it." % rel["version"], False))
+        except Exception as e:
+            d["upd_error"] = "The update didn't install: %s. Nothing was changed." % e
+            self._save_later()
+            self._queue.append((d["upd_error"], True))
+
+    def _save_later(self):
+        self._save_pending = True
+
+    def _flush(self):
+        """UI thread: saves the state file and shows notices the worker made."""
+        if self._save_pending:
+            self._save_pending = False
+            self.state.save()
+        q, self._queue = self._queue, []
+        for text, warn in q:
+            notify(text, warn)
 
     def _cache(self, snap):
         info = snap.get("info") or {}
+        v = snap.get("vars") or {}
         c = {"warrig": bool(snap.get("warrig")) and bool(snap.get("api_ok")), "build": info.get("build"),
              "macros": snap.get("macros", 0), "features": info.get("features") or [],
-             "fwretract": (snap.get("vars") or {}).get("warrig_fwretract", 0), "t": int(time.time())}
+             "fwretract": v.get("warrig_fwretract", 0), "t": int(time.time()),
+             # for the external spool check when slicing (print macros 55)
+             "box_slots": min(int(_num(v.get("box_count"), 0)) * 4, 16), "box_on": int(_num(v.get("enable_box"), 0)),
+             "vt": {str(n): str(v.get("value_t%d" % n) or "") for n in range(16) if v.get("value_t%d" % n)}}
         old = dict(self.state.data.get("cache") or {})
         old.pop("t", None)
         new = dict(c)
         new.pop("t", None)
         if old != new:
             self.state.data["cache"] = c
-            self.state.save()
+            self._save_later()
 
     def _readback(self, rig):
         """Reads what the printer used at its newest print start and tells the person if it isn't what they picked."""
@@ -1414,12 +1965,12 @@ class Runtime:
         fresh = bool(exp.get("t")) and time.time() - exp["t"] < 3 * 3600
         if exp and not fresh:
             d["expect"] = exp = {}
-            self.state.save()
-        if time.time() - self._rb_t < (5 if fresh else 30):
+            self._save_later()
+        if time.time() - self._rb_t < (5 if fresh else 120):
             return
         self._rb_t = time.time()
         try:
-            got = rig.start_lines()
+            got = rig.start_lines(200 if fresh else 60)
         except Exception:
             return
         if not got:
@@ -1443,14 +1994,14 @@ class Runtime:
         }
         if fresh:
             d["expect"] = {}
-        self.state.save()
+        self._save_later()
         if first or not fresh or not d.get("notices", 1):
             return
         name = os.path.splitext(os.path.basename(d["last_print"]["file"] or "print"))[0].replace(".gcode", "")
         if diffs:
-            notify("WarRig · %s started, not quite as set: %s" % (name, "; ".join(diffs)), True)
+            self._queue.append(("WarRig · %s started, not quite as set: %s" % (name, "; ".join(diffs)), True))
         else:
-            notify("WarRig · %s started as set: %s" % (name, summary(used)))
+            self._queue.append(("WarRig · %s started as set: %s" % (name, summary(used)), False))
 
     def _notices(self):
         d = self.state.data
@@ -1479,7 +2030,8 @@ class Runtime:
             "host": host,
             "host_text": (host.replace("http://", "").replace(":7125", "") if host else ""),
             "has_key": bool(d.get("api_key")),
-            "restart": bool(host) and origin != self.declared,
+            "restart": bool(host) and origin not in self.declared,
+            "host_auto": int(d.get("host_auto", 1)),
             "prime_near": int(d.get("prime_near", 1)),
             "one": d.get("one") or {},
             "slot_map": d.get("slot_map") or {},
@@ -1488,6 +2040,13 @@ class Runtime:
             "last_print": d.get("last_print") or {},
             "expect": bool((d.get("expect") or {}).get("t")),
             "notice": d.get("last_step_notice", ""),
+            "updates": int(d.get("updates", 1)),
+            "upd": {"latest": (d.get("upd_latest") or {}).get("version", ""),
+                    "newer": bool(_vtuple((d.get("upd_latest") or {}).get("version")) and
+                                  _vtuple((d.get("upd_latest") or {}).get("version")) > _vtuple(PLUGIN_VERSION)),
+                    "installed": d.get("upd_installed", "") if d.get("upd_installed") != PLUGIN_VERSION else "",
+                    "checked": int(d.get("upd_checked") or 0), "error": d.get("upd_error", ""),
+                    "url": (d.get("upd_latest") or {}).get("url", "")},
         }
         v.update(orca_view())
         return v
@@ -1503,6 +2062,9 @@ class Runtime:
         try:
             if cmd == "poll":
                 return self.state_msg()
+            if cmd == "jserr":
+                dlog("page error: %s" % str(msg.get("msg", ""))[:500])
+                return {"type": "logged"}
             r = self.rig()
             if cmd == "set_var":
                 self._need(r).set_var(msg.get("name"), msg.get("value"))
@@ -1519,6 +2081,13 @@ class Runtime:
             if cmd == "all_stock":
                 self._need(r).all_stock()
                 return self._done("Every print option is back to stock.")
+            if cmd == "skip_obj":
+                self._need(r).skip_object(msg.get("name"))
+                self._wake.set()
+                return self._done("Skipped. The other objects carry on.")
+            if cmd == "obj_speed":
+                self._need(r).object_speed(msg.get("name", ""), msg.get("pct"))
+                return self._done("%s: speed %s%%." % (msg.get("name", ""), msg.get("pct")))
             if cmd in ("pause", "resume", "cancel"):
                 getattr(self._need(r), cmd)()
                 return self._done({"pause": "Pausing.", "resume": "Resuming.", "cancel": "Stopping the print."}[cmd])
@@ -1528,16 +2097,28 @@ class Runtime:
                 h = orca_print_host()
                 if not h:
                     raise LinkError("The selected Orca printer profile has no printer address.")
-                return self._save_host(h)
+                r = self._save_host(h)
+                self.state.data["host_auto"] = 1     # follow OrcaSlicer's printer again
+                self.state.save()
+                return r
+            if cmd == "pair_code":
+                return self._pair(msg.get("code", ""), msg.get("orca", 1))
             if cmd == "save_key":
                 d["api_key"] = (msg.get("key") or "").strip()
                 self.state.save()
                 return self._done("API key saved.")
             if cmd == "set_plugin":
-                if msg.get("key") in ("notices",):
+                if msg.get("key") in ("notices", "updates"):
                     d[msg["key"]] = 1 if msg.get("value") else 0
                     self.state.save()
                 return self._done("")
+            if cmd == "update_check":
+                self._update_check = True
+                self._wake.set()
+                return self._done("Checking GitHub for a newer WarRig plugin.")
+            if cmd == "update_now":
+                self.update_now()
+                return self._done("Downloading the update.")
             if cmd == "set_prime":
                 d["prime_near"] = 1 if msg.get("value") else 0
                 self.state.save()
@@ -1560,8 +2141,13 @@ class Runtime:
             if cmd == "setup":
                 return self._done(orca_setup(), True)
             if cmd == "open_panel":
-                open_panel()
-                return self._done("")
+                try:
+                    open_panel()
+                except Exception as e:
+                    dlog("panel didn't open: %s" % e)
+                    raise LinkError("The WarRig panel couldn't open (%s)." % e)
+                # OrcaSlicer only shows panels on the Prepare and Preview tabs, and a plugin can't switch tabs
+                return self._done("WarRig panel opened. Go to the Prepare tab: it's on the right.")
             return self._done("Unknown request.", False)
         except LinkError as e:
             return self._done(str(e), False)
@@ -1574,7 +2160,8 @@ class Runtime:
         return r
 
     def _done(self, msg, ok=True):
-        self.last_t = 0.0          # the next poll reads fresh
+        self.last_t = 0.0          # read fresh straight away
+        self._wake.set()
         return {"type": "result", "ok": ok, "msg": msg}
 
     def _save_host(self, text):
@@ -1584,11 +2171,35 @@ class Runtime:
         if not is_home_network(host):
             raise LinkError("Only printers on your home network (or Tailscale) can be added.")
         self.state.data["host"] = host
+        self.state.data["host_auto"] = 0         # typed in: stop following OrcaSlicer's printer
+        known = list(self.state.data.get("known_hosts") or [])
+        if origin not in known:
+            self.state.data["known_hosts"] = (known + [origin])[-12:]
         self.state.save()
         self._rig = None
-        if origin != self.declared:
-            return self._done("Saved. Restart OrcaSlicer once so the plugin may reach %s." % origin)
+        if not self._ask_access(origin):
+            return self._done("Saved. OrcaSlicer didn't allow %s: restart OrcaSlicer once and press Yes." % origin)
         return self._done("Printer saved.")
+
+    def _pair(self, text, put_in_orca=1):
+        """UI thread: the printer's access code -> its key, kept by the plugin (and OrcaSlicer if asked)."""
+        d = self.state.data
+        code = normalize_access_code(text)
+        if not code:
+            raise LinkError("Access codes look like WR-4TC7 (on the printer: Settings > Network).")
+        host = d.get("host")
+        if not host:
+            raise LinkError("Add the printer address first.")
+        if normalize_host(host)[1] not in self.declared:
+            raise LinkError("Restart OrcaSlicer once so the plugin may reach this printer, then enter the code.")
+        key = Moonraker(host, "").pair(code)
+        d["api_key"] = key
+        self.state.save()
+        self._rig = None
+        msg = "Access code accepted."
+        if put_in_orca:
+            msg += " " + orca_set_apikey(key, host)
+        return self._done(msg)
 
     # ---- the slicing step -----------------------------------------------------------------------
     def post_process(self, ctx):
@@ -1605,7 +2216,8 @@ class Runtime:
             one = {k: v for k, v in (d.get("one") or {}).items() if v is not None}
             done = []
             if macros >= 30:
-                found, start, lines = patch_file(ctx.gcode_path, 0, one, macros)   # 1.2.3: the printer draws the stock front lines (NEAR ignored since macros 35)
+                smap_file = (d.get("slot_map") or {}) if macros >= MAP_MACROS else {}
+                found, start, lines = patch_file(ctx.gcode_path, 0, one, macros, smap_file)   # 1.2.3: the printer draws the stock front lines (NEAR ignored since macros 35)
                 if not found or not start:
                     notes.append("This printer profile has no WarRig start G-code. WarRig tab > Plugin settings > Set up.")
                 else:
@@ -1613,17 +2225,24 @@ class Runtime:
                 if any("once_soft" in x for x in lines):
                     done.append("soft filament: slower printing")
                 lines = [x for x in lines if "once_soft" not in x]
+                if any("once_map" in x for x in lines):
+                    done.append("colour-to-slot written into the file")
+                lines = [x for x in lines if "value_t" not in x and "once_map" not in x]
                 if lines:
                     done.append("%d choice%s written into the file" % (len(lines), "" if len(lines) == 1 else "s"))
                 if one and len(lines) < len(one):
                     notes.append("Some of this print's choices need newer WarRig print macros and were left out.")
             elif one:
                 notes.append("This print's choices need WarRig print macros rev 30 or newer.")
+            ext = ext_spool_note(ctx.gcode_path, cache, (d.get("slot_map") or {}) if macros >= MAP_MACROS else {}) \
+                if macros >= EXT_MACROS else ""
+            if ext:
+                notes.append(ext)
             orca_fw = str(ctx.config_value("use_firmware_retraction") or "0").strip().startswith("1")
             if int(cache.get("fwretract") or 0) == 1 and not orca_fw:
                 notes.append("The printer uses firmware retraction but this Orca printer profile doesn't.")
-            smap = d.get("slot_map") or {}
-            allowed = normalize_host(d["host"])[1] == self.declared
+            smap = (d.get("slot_map") or {}) if macros < MAP_MACROS else {}   # rev 50+: it went into the file
+            allowed = normalize_host(d["host"])[1] in self.declared
             if to_printer:
                 # read back what the printer uses when this print starts
                 d["expect"] = {"t": int(time.time()), "one": {k: (d.get("one") or {}).get(k) for k in ONE_PRINT_KEYS}}
@@ -1641,11 +2260,46 @@ class Runtime:
                     notes.append("This print's colour-to-slot choices weren't sent: %s" % e)
             if to_printer:
                 d["one"] = {k: None for k in ONE_PRINT_KEYS}       # this print only: back to the printer's setting
+                if macros >= MAP_MACROS:
+                    d["slot_map"] = {}
             d["last_step_notice"] = " ".join(notes)
             if notes:
                 d["pending_notice"] = "WarRig: " + " ".join(notes)
             self.state.save()
             return ", ".join(done) or "nothing to change"
+
+
+START_EXT_RE = re.compile(r"^\s*PRINT_START\b[^\n]*\bEXTRUDER=(\d+)", re.M)
+
+
+def ext_spool_note(path, cache, smap):
+    """Print macros 55: when the first filament is past the BOX's slots and no BOX slot is picked for it, the
+    printer prints it from the external spool with the BOX off - and stops if that spool isn't loaded."""
+    nsl = int(_num(cache.get("box_slots"), 0))
+    if nsl <= 0 or not int(_num(cache.get("box_on"), 0)):
+        return ""
+    ext = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f):
+                m = START_EXT_RE.match(line)
+                if m:
+                    ext = int(m.group(1))
+                    break
+                if i > 200000:
+                    break
+    except OSError:
+        return ""
+    if ext is None or ext < nsl:
+        return ""
+    pick = (smap or {}).get(str(ext), (smap or {}).get(ext))
+    if pick is not None and 0 <= int(_num(pick, -1)) < nsl:
+        return ""
+    vt = str((cache.get("vt") or {}).get(str(ext)) or "")
+    if pick is None and vt.startswith("slot") and vt[4:].isdigit() and int(vt[4:]) < nsl:
+        return ""
+    return ("Filament %d isn't in the BOX (it has %d slots), so the printer prints it from the external spool with the "
+            "BOX off. Load it first (Filament > Load EXT), or pick a BOX slot for it in the WarRig panel." % (ext + 1, nsl))
 
 
 def notify(text, warn=False):
@@ -1654,6 +2308,56 @@ def notify(text, warn=False):
         orca.host.ui.push_notification(L.WarningNotificationLevel if warn else L.RegularNotificationLevel, text)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------------------------
+# Plugin updates from the GitHub releases (asks before installing; takes effect after a restart)
+# ---------------------------------------------------------------------------------------------
+UPDATE_REPO = "RuntimeRangerVS/WarRig-Orcaslicer-Plugin"
+UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
+UPDATE_ORIGINS = ["https://api.github.com", "https://github.com",
+                  "https://objects.githubusercontent.com", "https://release-assets.githubusercontent.com"]
+UPDATE_EVERY = 24 * 3600
+
+
+def _vtuple(v):
+    m = re.match(r"^\s*[vV]?(\d+)\.(\d+)\.(\d+)", str(v or ""))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _http_get(url, accept="application/vnd.github+json", limit=4 * 1024 * 1024):
+    req = urllib.request.Request(url, headers={"User-Agent": "WarRig-OrcaPlugin/" + PLUGIN_VERSION, "Accept": accept})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("download too big")
+    return data
+
+
+def latest_release():
+    """{"version","tag","notes","url","asset"} of the newest GitHub release, or raises."""
+    rel = json.loads(_http_get(UPDATE_API).decode("utf-8"))
+    tag = str(rel.get("tag_name") or "")
+    if not _vtuple(tag):
+        raise ValueError("the newest release has no version number")
+    asset = ""
+    for a in rel.get("assets") or []:
+        n = str(a.get("name") or "")
+        if n.lower().endswith(".zip") and "warrig" in n.lower():
+            asset = str(a.get("browser_download_url") or "")
+            break
+    return {"version": ".".join(str(x) for x in _vtuple(tag)), "tag": tag, "asset": asset,
+            "notes": str(rel.get("body") or "")[:2000], "url": str(rel.get("html_url") or "")}
+
+
+def check_update_file(text, version):
+    """The downloaded warrig.py must be this plugin, the version the release says, and valid Python."""
+    if "@orca.plugin" not in text or "class WarRigPlugin" not in text:
+        raise ValueError("the download is not the WarRig plugin")
+    m = re.search(r'^PLUGIN_VERSION = "([^"]+)"', text, re.M)
+    if not m or _vtuple(m.group(1)) != _vtuple(version):
+        raise ValueError("the download is not version %s" % version)
+    compile(text, "warrig.py", "exec")
 
 
 def _pb():
@@ -1671,14 +2375,42 @@ def _cfg(pb, key):
         return ""
 
 
+def orca_profile_hosts():
+    """Printer addresses saved in the person's own OrcaSlicer printer profiles (Wi-Fi icon > Host),
+    read from the profile files, so the plugin can be allowed to reach them when OrcaSlicer starts."""
+    found = []
+    try:
+        if not USER_DIR or not os.path.isdir(USER_DIR):
+            return found
+        for acct in os.listdir(USER_DIR):
+            mdir = os.path.join(USER_DIR, acct, "machine")
+            if not os.path.isdir(mdir):
+                continue
+            for name in os.listdir(mdir):
+                if not name.lower().endswith(".json"):
+                    continue
+                try:
+                    with open(os.path.join(mdir, name), "r", encoding="utf-8") as f:
+                        v = (json.load(f) or {}).get("print_host")
+                except Exception:
+                    continue
+                h, origin = normalize_host(v if isinstance(v, str) else "")
+                if h and is_home_network(h) and h not in [x[0] for x in found]:
+                    found.append((h, origin))
+    except Exception:
+        pass
+    return found[:12]
+
+
 def orca_print_host():
     pb = _pb()
     if pb is None:
         return ""
     try:
-        return str(pb.current_printer_preset().config_value("print_host") or "")
+        v = str(pb.current_printer_preset().config_value("print_host") or "")
     except Exception:
-        return _cfg(pb, "print_host")
+        v = ""
+    return v or str(_cfg(pb, "print_host") or "")   # the printer connection may sit in the full config
 
 
 def orca_view():
@@ -1700,12 +2432,19 @@ def orca_view():
     except Exception:
         printer = ""
     steps = parse_strings(_cfg(pb, "slicing_pipeline_plugin"))
+    sg = _saved_value(pb, "printers", "machine_start_gcode")
+    ss = _saved_value(pb, "prints", "slicing_pipeline_plugin")
+    sl = _saved_value(pb, "prints", "exclude_object")
     return {
         "filaments": fil,
         "bed_type": _cfg(pb, "curr_bed_type"),
         "checks": {"start": start_gcode_is_warrig(_cfg(pb, "machine_start_gcode").replace("\\n", "\n")),
                    "printer": printer, "step": CAP_STEP in steps,
-                   "labels": _cfg(pb, "exclude_object") == "1"},
+                   "labels": _cfg(pb, "exclude_object") == "1",
+                   # None = can't tell; False = set now but not saved, so it goes when OrcaSlicer restarts
+                   "start_saved": None if sg is None else start_gcode_is_warrig(sg.replace("\\n", "\n")),
+                   "step_saved": None if ss is None else CAP_STEP in parse_strings(ss),
+                   "labels_saved": None if sl is None else sl == "1"},
     }
 
 
@@ -1718,14 +2457,83 @@ def write_texture():
         return False
 
 
+PLUGIN_ENTRY = "warrig;;" + CAP_STEP        # how OrcaSlicer lists this step in a process profile's "plugins"
+
+
+def _selected(pb, kind):
+    try:
+        return getattr(pb, kind).get_selected_preset()
+    except Exception:
+        return None
+
+
+def _user_file(preset):
+    """The profile's own .json file, when it is one of the user's profiles OrcaSlicer saved."""
+    try:
+        if preset is None or not preset.is_user():
+            return ""
+        f = preset.file or ""
+    except Exception:
+        return ""
+    if not f.lower().endswith(".json") or not USER_DIR:
+        return ""
+    if not os.path.abspath(f).lower().startswith(os.path.abspath(USER_DIR).lower() + os.sep):
+        return ""
+    return f if os.path.isfile(f) else ""
+
+
+def _save_profile_file(path, change):
+    """Writes the change into the saved profile, so it stays after OrcaSlicer restarts."""
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("not a profile")
+    change(data)
+    text = json.dumps(data, ensure_ascii=False, indent="\t", sort_keys=True) + "\n"
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def _add(lst, value):
+    lst = list(lst) if isinstance(lst, list) else ([lst] if lst else [])
+    if value not in lst:
+        lst.append(value)
+    return lst
+
+
+def orca_set_apikey(key, host):
+    """UI thread: puts the printer's key in OrcaSlicer's printer connection (the API Key box), when the
+    selected printer is this one, so Send to printer works with the access code on too."""
+    h, _ = normalize_host(orca_print_host())
+    if h != host:
+        return "OrcaSlicer's selected printer has another address, so its API Key box was left alone."
+    try:
+        tx = orca.host.preset.printer.begin_update()
+        tx.set("printhost_apikey", key)
+        tx.commit()
+    except Exception:
+        return "OrcaSlicer's API Key box couldn't be filled in; Send to printer may ask for it."
+    pr = _selected(_pb(), "printers")
+    f = _user_file(pr)
+    if f:
+        try:
+            _save_profile_file(f, lambda data: data.__setitem__("printhost_apikey", key))
+            return "Also saved in OrcaSlicer's printer connection."
+        except Exception:
+            pass
+    return ("Also put in OrcaSlicer's printer connection: save the printer profile in OrcaSlicer to keep it.")
+
+
 def orca_setup():
-    """Edits the active printer and process profiles (unsaved, like an edit in the GUI)."""
-    done, failed = [], []
+    """Edits the active printer and process profiles and, when they are the user's own profiles, saves the
+    change into their files too, so it is kept after a restart."""
+    done, failed, saved, unsaved = [], [], [], []
     pb = _pb()
+    texture = write_texture()
     try:
         tx = orca.host.preset.printer.begin_update()
         tx.set("machine_start_gcode", escape_cstyle(ORCA_START_GCODE))
-        if write_texture():
+        if texture:
             tx.set("bed_custom_texture", escape_cstyle(TEXTURE_PATH))
         tx.commit()
         done.append("printer profile")
@@ -1741,9 +2549,50 @@ def orca_setup():
         done.append("process profile")
     except Exception as e:
         failed.append("process profile (%s)" % e)
+
+    def printer_change(d):
+        d["machine_start_gcode"] = ORCA_START_GCODE
+        if texture:
+            d["bed_custom_texture"] = TEXTURE_PATH
+
+    def process_change(d):
+        d["slicing_pipeline_plugin"] = _add(d.get("slicing_pipeline_plugin"), CAP_STEP)
+        d["plugins"] = _add(d.get("plugins"), PLUGIN_ENTRY)
+        d["exclude_object"] = "1"
+
+    for kind, change in (("printers", printer_change), ("prints", process_change)):
+        if (kind == "printers" and "printer profile" not in done) or (kind == "prints" and "process profile" not in done):
+            continue
+        pr = _selected(pb, kind) if pb else None
+        name = getattr(pr, "name", "") if pr is not None else ""
+        f = _user_file(pr)
+        if not f:
+            unsaved.append(name or kind)
+            continue
+        try:
+            _save_profile_file(f, change)
+            saved.append(name)
+        except Exception as e:
+            unsaved.append("%s (%s)" % (name, e))
     if failed:
         raise LinkError("Set up didn't finish: " + "; ".join(failed) + ". Changes that worked are kept.")
-    return "Set up the %s. Save them in OrcaSlicer (they show as changed)." % " and ".join(done)
+    msg = "Set up the %s." % " and ".join(done)
+    if saved:
+        msg += " Saved in " + " and ".join('"%s"' % n for n in saved) + "."
+    if unsaved:
+        msg += (" Save " + " and ".join('"%s"' % n for n in unsaved) + " yourself in OrcaSlicer"
+                " (built-in profiles can't be changed: save them as your own profile).")
+    return msg
+
+
+def _saved_value(pb, kind, key):
+    """The value in the saved profile (not the unsaved edit)."""
+    pr = _selected(pb, kind)
+    try:
+        v = pr.config_value(key) if pr is not None else None
+    except Exception:
+        return None
+    return None if v is None else str(v)
 
 
 RT = None
@@ -1823,5 +2672,21 @@ class WarRigPlugin(orca.base):
         orca.register_capability(WarRigPanel)
         st = StateFile(STATE_PATH).data
         origin = normalize_host(st.get("host", ""))[1]
-        if origin:
-            orca.request_permissions(network=[origin])
+        # every printer address used before, so switching printers in OrcaSlicer needs no restart
+        others = [o for o in (st.get("known_hosts") or []) if o and o != origin][-12:]
+        for _h, o in orca_profile_hosts():     # and every address in OrcaSlicer's own printer profiles
+            if o and o != origin and o not in others:
+                others.append(o)
+        ask = {"threading": True}            # the printer is read on a background thread (no freezes)
+        ask["network"] = ([origin] if origin else []) + others + UPDATE_ORIGINS   # the printers, and GitHub for updates
+        if USER_DIR:
+            ask["fs_readwrite"] = [os.path.join(USER_DIR, "*")]   # Set up saves into your own profiles
+        try:
+            orca.request_permissions(**ask)
+        except TypeError:                     # older OrcaSlicer without some of these
+            if origin:
+                orca.request_permissions(network=[origin])
+        try:
+            runtime()._start_worker()         # checks for plugin updates even before a WarRig page is opened
+        except Exception:
+            pass
