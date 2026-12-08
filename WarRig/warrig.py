@@ -5,7 +5,7 @@
 # name = "WarRig"
 # description = "WarRig Firmware Mod for the QIDI Q2: the printer's WarRig options in a WarRig tab, a WarRig panel in Prepare, with this print's choices written into the G-code when you slice, and a read-back of what the printer used."
 # author = "RuntimeRangerVS"
-# version = "1.5.3"
+# version = "1.5.4"
 # ///
 """WarRig for OrcaSlicer.
 
@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PLUGIN_VERSION = "1.5.3"
+PLUGIN_VERSION = "1.5.4"
 LINK_APIS = (1, 2)               # WarRig Link contract versions this plugin knows
 CLIENT_NAME = "slicer"
 
@@ -466,7 +466,10 @@ class WarRig:
             out["box"] = name_slots(g("box") or {})
             out["ack"] = g("next_print_ack") or {}
             ev = g("events") or {}
-            out["events"] = (ev.get("list") or [])[-6:] if isinstance(ev, dict) else []
+            evl = (ev.get("list") or []) if isinstance(ev, dict) else []
+            out["events"] = evl[-6:]
+            # (build 120) the weekly health report the printer sends to the app
+            out["health"] = next((e for e in reversed(evl) if isinstance(e, dict) and e.get("type") == "health"), None)
             out["shaper"] = self.read_shaper()
             clients = g("clients") or {}
             out["clients"] = {k: v for k, v in clients.items() if isinstance(v, dict)}
@@ -1273,6 +1276,8 @@ function pOverview(){
  h+='</div><div class="cola">';
  var on=[];for(var k in VARNAMES){var v=V(k);if(v===undefined)continue;if(String(v)!==String(DEF[k])){var n=VARNAMES[k];on.push([n[0],n[1]?(n[1][v]||v):(k==='warrig_chamber_pre'?v+'°':'On')]);}}
  h+='<div class="box"><div class="h" style="font-size:18px;margin-bottom:6px">Changed on the printer</div>'+(on.length?on.map(function(x){return '<div class="kv"><span style="color:var(--t2)">'+esc(x[0])+'</span><b>'+esc(x[1])+'</b></div>';}).join(''):'<div class="sub">Nothing. The printer prints like stock.</div>')+'<button class="btn p" style="width:100%;margin-top:10px" data-go="start">Edit printer options</button></div>';
+ var hev=p.health;
+ if(hev){var hd=new Date((hev.t||0)*1000);h+='<div class="box"><div class="lab" style="margin:0 0 6px">Printer health · last 7 days</div><div style="white-space:pre-line;font-size:13px;line-height:1.5">'+esc(hev.msg||'')+'</div><div class="sub" style="margin-top:6px">Weekly report from the printer, '+hd.toLocaleDateString()+'. More on the printer: Care &gt; Health.</div></div>';}
  var cl=p.clients||{},app=cl.app&&(Date.now()/1000-cl.app.t)<150;
  h+='<div class="box"><div class="lab" style="margin:0 0 4px">Versions</div><div class="kv"><span>WarRig</span><b>'+esc(i.version||'?')+'</b></div><div class="kv"><span>Print macros</span><b>V1 (rev '+esc(p.macros||'?')+')</b></div><div class="kv"><span>Printer firmware</span><b>'+esc(i.fw||'?')+'</b></div><div class="kv"><span>Companion</span><b>'+(app?'online':'not open')+'</b></div></div>';
  h+='<div class="box"><div class="lab" style="margin:0 0 6px">This print</div><div class="sub" style="margin-bottom:8px">Bed mesh, Z tilt, reload, after the print and colour-to-slot for the next print are picked in the WarRig panel in Prepare. They are written into the G-code when you slice.</div><button class="btn" style="width:100%" data-act="open_panel">Open the WarRig panel in Prepare</button></div>';
@@ -1390,7 +1395,7 @@ function pSystem(){var d=busy(),h=head('System','Changed only while the printer 
  h+=row('Small system log','Caps the log at 50 MB (stock 500 MB). Older log entries are deleted. On by default.',swConf('tw_log',build()>=59?1:0,d));
  h+=row('Wi-Fi always awake','Wi-Fi power save off. On by default.',swConf('tw_wifi',build()>=59?1:0,d));
  h+=row('Klipper priority','Klipper runs ahead of the other programs',swConf('tw_klip',0,d));
- if(build()>=116){var bf=Number(C('tw_fan',0));bf=bf<=0?0:bf===1?40:bf<=30?25:bf<=50?40:60;h+=row('Board fan',(build()>=119?'Stock: full speed whenever the Z motors are on, so always. Quiet: full when printing, heating or the extruder motor is on; when idle it speeds up if the printer gets warm (from 50°C, full at 65°C). It never stops. Restarts Klipper (about 30 s), asks first.':'Stock: full speed whenever the Z motors are on, so always. Quiet: lower when idle, full when the nozzle, bed or chamber heats or the extruder runs. Restarts Klipper (about 30 s), asks first.'),'<div class="seg">'+[[0,'Stock'],[25,'25%'],[40,'40%'],[60,'60%']].map(function(o){return '<button class="'+(bf===o[0]?'on':'')+'" data-boardfan="'+o[0]+'"'+(d?' disabled':'')+'>'+o[1]+'</button>';}).join('')+'</div>');}
+ if(build()>=116){var bf=Number(C('tw_fan',0));bf=bf<=0?0:bf===1?40:bf<=30?25:bf<=50?40:60;h+=row('Board fan',(build()>=121?'Stock: full speed whenever the Z motors are on, so always. Quiet: full when printing, heating or the extruder motor is on; when idle it speeds up if the printer gets warm (from 50°C, full at 65°C). It never stops. Switching between Stock and a level restarts Klipper (about 30 s) and asks first; another level needs no restart.':build()>=119?'Stock: full speed whenever the Z motors are on, so always. Quiet: full when printing, heating or the extruder motor is on; when idle it speeds up if the printer gets warm (from 50°C, full at 65°C). It never stops. Restarts Klipper (about 30 s), asks first.':'Stock: full speed whenever the Z motors are on, so always. Quiet: lower when idle, full when the nozzle, bed or chamber heats or the extruder runs. Restarts Klipper (about 30 s), asks first.'),'<div class="seg">'+[[0,'Stock'],[25,'25%'],[40,'40%'],[60,'60%']].map(function(o){return '<button class="'+(bf===o[0]?'on':'')+'" data-boardfan="'+o[0]+'"'+(d?' disabled':'')+'>'+o[1]+'</button>';}).join('')+'</div>');}
  h+=row('Motor tuning (TMC)','X and Y drivers, restarts Klipper (about 30 s)',swConf('tw_tmc',0,d));
  h+=row("Maker's cloud link off",build()&&build()<58?'Needs a newer WarRig on the printer':'Stops the maker\'s own remote link. WarRig Companion, the slicer and Tailscale keep working.',swConf('tw_tun',0,d||(build()&&build()<58)));
  h+='</div><div class="lab">Printer sounds</div><div class="card">';
@@ -1455,7 +1460,9 @@ document.addEventListener('click',function(e){var b=e.target.closest('button,[da
  var pg=b.getAttribute('data-page');if(pg){page=pg;render();document.getElementById('main').scrollTop=0;return;}
  var go=b.getAttribute('data-go');if(go){page=go;render();return;}
  var v=b.getAttribute('data-var');if(v!==null){var val=b.getAttribute('data-val');send({cmd:'set_var',name:v,value:val});return;}
- var bfn=b.getAttribute('data-boardfan');if(bfn!==null){var bv=Number(bfn);if(bv===Number(C('tw_fan',0)))return;ask('Save the board fan setting?','Klipper reads it only when it starts, so it restarts (about 30 seconds). If it does not come back, the setting goes back at once.',function(){send({cmd:'set_conf',key:'tw_fan',value:bv});},'Save');return;}
+ var bfn=b.getAttribute('data-boardfan');if(bfn!==null){var bv=Number(bfn),bc=Number(C('tw_fan',0));if(bv===bc)return;
+  if(build()>=121&&bc>0&&bv>0){send({cmd:'set_conf',key:'tw_fan',value:bv});return;}   // (build 121) another level: no restart
+  ask('Save the board fan setting?',build()>=121?'Klipper restarts to switch the board fan control on or off (about 30 seconds) - the BOX checks its slots again, like after any restart. Changing the level later needs no restart. If Klipper does not come back, the setting goes back at once.':'Klipper reads it only when it starts, so it restarts (about 30 seconds). If it does not come back, the setting goes back at once.',function(){send({cmd:'set_conf',key:'tw_fan',value:bv});},'Save');return;}
  var skn=b.getAttribute('data-skipobj');if(skn!==null){ask('Skip '+b.getAttribute('data-num')+' · '+skn+'?','The other objects carry on. Can\'t be undone for this print.',function(){send({cmd:'skip_obj',name:skn});},'Skip');return;}
  var osn=b.getAttribute('data-objspeed');if(osn!==null){send({cmd:'obj_speed',name:osn,pct:Number(b.getAttribute('data-val'))});return;}
  var c=b.getAttribute('data-conf');if(c!==null){var cv=Number(b.getAttribute('data-val'));if(c==='tw_log'&&cv===1){ask('Small system log','Older log entries on the printer are deleted. Turn it on?',function(){send({cmd:'set_conf',key:c,value:cv});},'Turn on');return;}if(c==='tw_moves'){ask(cv===1?'Faster probing moves?':'Faster probing moves off?',cv===1?'The head moves between the probe points at 250 mm/s (stock 100), Z tilt at 300 mm/s (stock 150), and Z homing backs off 5 mm before its second touch (stock 10). Klipper restarts (about 30 seconds); if it does not come back the change is undone.':'Bed mesh and Z tilt travel go back to the stock speeds. Klipper restarts (about 30 seconds).',function(){send({cmd:'set_conf',key:c,value:cv});},cv===1?'Switch on':'Switch off');return;}send({cmd:'set_conf',key:c,value:cv});return;}

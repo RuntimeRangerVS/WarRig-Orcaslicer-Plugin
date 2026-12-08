@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/RuntimeRangerVS/WarRig-Orcaslicer-Plugin?label=download&color=ff7a12"></a>
-  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.5.3-ff7a12">
+  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.5.4-ff7a12">
   <img alt="Printer" src="https://img.shields.io/badge/printer-QIDI%20Q2-ff7a12">
   <img alt="OrcaSlicer" src="https://img.shields.io/badge/OrcaSlicer-2.5%20or%20newer-555">
   <img alt="WarRig" src="https://img.shields.io/badge/WarRig-V1.0-555">
@@ -32,7 +32,7 @@ left exactly as OrcaSlicer makes it.
 
 ## Contents
 
-- [What's new in 1.5.3](#whats-new-in-153)
+- [What's new in 1.5.4](#whats-new-in-154)
 - [Install](#install)
 - [Connect to your printer](#connect-to-your-printer)
 - [Set up OrcaSlicer](#set-up-orcaslicer)
@@ -48,7 +48,7 @@ left exactly as OrcaSlicer makes it.
 
 ---
 
-## What's new in 1.5.3
+## What's new in 1.5.4
 
 - **Objects map and Skip** - while printing, the plate from above with each object numbered, like the printer
   screen. Each object has its own speed and a Skip button.
@@ -59,7 +59,10 @@ left exactly as OrcaSlicer makes it.
   slice.
 - **Keep filament in head** - one switch, like on the printer: stays in the head between prints, no reload.
 - **Board fan** - Stock, or 25 / 40 / 60 % when idle: full speed when printing, heating or the extruder runs, and
-  faster when the printer gets warm. The Air system page shows its live speed and the printer computer's temperature.
+  faster when the printer gets warm. Changing the level needs no restart. The Air system page shows its live speed
+  and the printer computer's temperature.
+- **Printer health** - the Overview shows the printer's weekly health report: prints done and stopped, and anything
+  to look at.
 - **Setup** - shows the setup picked in the printer's setup wizard: A Standard, B Fast, C Quiet or your own.
 - **Finds your printer** - follows the printer picked in OrcaSlicer, with no restart for a new address.
 - **Access code** - works with the printer's access code and fills in OrcaSlicer's API Key for you.
@@ -69,10 +72,10 @@ left exactly as OrcaSlicer makes it.
 
 ## Install
 
-Plugin 1.5.3 is made for the newest WarRig V1.0. You need a QIDI Q2 running WarRig V1.0,
+Plugin 1.5.4 is made for the newest WarRig V1.0. You need a QIDI Q2 running WarRig V1.0,
 OrcaSlicer 2.5 or newer, and the printer and PC on the same home network.
 
-1. Download **WarRig_OrcaPlugin.zip** (plugin 1.5.3) from the
+1. Download **WarRig_OrcaPlugin.zip** (plugin 1.5.4) from the
    [latest release](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest)
    (or [download/WarRig_OrcaPlugin.zip](download/WarRig_OrcaPlugin.zip)).
 2. In OrcaSlicer open **Plugins** > **Install local plugin** and pick the zip - or close OrcaSlicer and unzip it so
@@ -123,7 +126,7 @@ print runs is off until you switch it on.
 
 The print with Pause and Stop (Stop asks twice), the **objects map** with speed per object and **Skip**, nozzle / bed /
 chamber, the **BOX** with grams left on each spool and the **EXT** spool, what is switched on, the last print and the
-versions. During the print start it also shows a **filament change** (S1 → S3, changing, flushing), the **bed
+versions, and the printer's weekly **health report**. During the print start it also shows a **filament change** (S1 → S3, changing, flushing), the **bed
 cooling** wait and heat soak.
 
 <p align="center"><img src="docs/images/overview.png" alt="Overview" width="100%"></p>
@@ -227,8 +230,8 @@ never waits for the network, and faster while it prints than when it is idle.
 
 - Nothing is written to a printer that isn't running WarRig, is on the stock screen, or runs a newer WarRig Link than
   the plugin knows.
-- System switches only change while the printer is idle. Anything that restarts Klipper (board fan, motor tuning,
-  faster probing moves) asks first, and "Small system log" asks before older log entries are deleted.
+- System switches only change while the printer is idle. Anything that restarts Klipper (switching the board fan between
+  Stock and a level, motor tuning, faster probing moves) asks first, and "Small system log" asks before older log entries are deleted.
 - Skip an object asks first and can't be undone for that print. Stop asks twice.
 - "Turn everything off (like stock)" is refused while printing.
 - Temperatures are held to the printer's own limits.
