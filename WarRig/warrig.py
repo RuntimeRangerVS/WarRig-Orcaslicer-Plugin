@@ -5,7 +5,7 @@
 # name = "WarRig"
 # description = "WarRig Firmware Mod for the QIDI Q2: the printer's WarRig options in a WarRig tab, a WarRig panel in Prepare, with this print's choices written into the G-code when you slice, and a read-back of what the printer used."
 # author = "RuntimeRangerVS"
-# version = "1.5.4"
+# version = "1.5.6"
 # ///
 """WarRig for OrcaSlicer.
 
@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PLUGIN_VERSION = "1.5.4"
+PLUGIN_VERSION = "1.5.6"
 LINK_APIS = (1, 2)               # WarRig Link contract versions this plugin knows
 CLIENT_NAME = "slicer"
 
@@ -125,6 +125,7 @@ STATUS_OBJECTS = (
     "gcode_macro%20_WR_OBJSPEED=pct",
 )
 OBJ_SPEED_MACROS = 53          # speed per object (screen: Speed > Per object)
+EXT_RETRACT_MACROS = 60        # WARRIG_EXT_RETRACT: pull the external spool's filament back out of the gears
 EXT_MACROS = 55                # a filament past the BOX's slots prints from the external spool (box off for that print)
 OBJ_SPEEDS = (100, 75, 50, 30)
 # What the screen sends for each air system mode (wr_screens2.c air_apply, BUILD 58). Auto sends nothing.
@@ -834,6 +835,23 @@ class WarRig:
         self.mr.gcode("WARRIG_OBJ_SPEED NAME=%s S=%d" % (n, p))
         return True
 
+    def ext_retract(self, temp, soft):
+        """Pulls the external spool's filament back out of the extruder gears, no cut (print macros 60, like the
+        screen and WarRig Companion). Only while idle."""
+        self._need_link()
+        if int(self.macros or 0) < EXT_RETRACT_MACROS:
+            raise LinkError("Needs a newer WarRig on the printer.")
+        st = self.mr.query()
+        if ((st.get("print_stats") or {}).get("state")) in ("printing", "paused"):
+            raise LinkError("Not while printing.")
+        t = max(190, min(300, int(_num(temp, 220))))
+        try:
+            self.mr.gcode("WARRIG_EXT_RETRACT S=%d L=100 T=%d" % (t, 1 if soft else 0), timeout=3)
+        except LinkError as e:
+            if "Can't reach" not in str(e):      # it heats first, so the answer comes minutes later: started
+                raise
+        return t
+
     def skip_object(self, name):
         """Stops printing one object for the rest of this print (screen: Skip an object). Can't be undone."""
         self._need_link()
@@ -1279,7 +1297,7 @@ function pOverview(){
  var hev=p.health;
  if(hev){var hd=new Date((hev.t||0)*1000);h+='<div class="box"><div class="lab" style="margin:0 0 6px">Printer health · last 7 days</div><div style="white-space:pre-line;font-size:13px;line-height:1.5">'+esc(hev.msg||'')+'</div><div class="sub" style="margin-top:6px">Weekly report from the printer, '+hd.toLocaleDateString()+'. More on the printer: Care &gt; Health.</div></div>';}
  var cl=p.clients||{},app=cl.app&&(Date.now()/1000-cl.app.t)<150;
- h+='<div class="box"><div class="lab" style="margin:0 0 4px">Versions</div><div class="kv"><span>WarRig</span><b>'+esc(i.version||'?')+'</b></div><div class="kv"><span>Print macros</span><b>V1 (rev '+esc(p.macros||'?')+')</b></div><div class="kv"><span>Printer firmware</span><b>'+esc(i.fw||'?')+'</b></div><div class="kv"><span>Companion</span><b>'+(app?'online':'not open')+'</b></div></div>';
+ h+='<div class="box"><div class="lab" style="margin:0 0 4px">Versions</div><div class="kv"><span>WarRig</span><b>'+esc(i.version||'?')+'</b></div><div class="kv"><span>Print macros</span><b>V1 (rev '+esc(p.macros||'?')+')</b></div><div class="kv"><span>Printer firmware</span><b>'+esc(i.fw||'?')+'</b></div>'+(function(){var nd=Number((p.conf||{}).nozzle_d||0);return [2,4,6,8].indexOf(nd)>=0?'<div class="kv"><span>Nozzle</span><b>'+(nd/10).toFixed(1)+' mm · '+(Number((p.conf||{}).nozzle_t||0)?'tungsten carbide':'hardened steel')+'</b></div>':'';})()+'<div class="kv"><span>Companion</span><b>'+(app?'online':'not open')+'</b></div></div>';
  h+='<div class="box"><div class="lab" style="margin:0 0 6px">This print</div><div class="sub" style="margin-bottom:8px">Bed mesh, Z tilt, reload, after the print and colour-to-slot for the next print are picked in the WarRig panel in Prepare. They are written into the G-code when you slice.</div><button class="btn" style="width:100%" data-act="open_panel">Open the WarRig panel in Prepare</button></div>';
  h+='</div></div>';return h;}
 function grams(i){var g=V('warrig_spool_g'+i);if(g===undefined||g===null||Number(V('warrig_spool_track'))===0)return '';g=Number(g);var lo=g<150;return '<div class="sub" style="'+(lo?'color:var(--warn);font-weight:600':'')+'">'+Math.round(g)+' g left</div>';}
@@ -1369,6 +1387,8 @@ function pAir(){var f=P().fans||{},st=P().status||{},m=Number(C('air_mode',0)),o
  h+='</div><div class="cola">'+legend()+'<div class="box sub">Picking a mode sends the same commands as the printer screen. Fan speeds during a print still come from Orca\'s filament cooling settings.</div></div></div>';return h;}
 function pBox(){var b=P().box||{},h=head('Filament &amp; BOX','Live from the printer');
  h+='<div class="cols"><div class="colm">'+boxChips();
+ if(mac()>=60){var xe=extSlot(),xt=String(((xe.s||{}).type)||'').toUpperCase(),xsoft=xt.indexOf('TPU')>=0,xtemp=xsoft?225:xt.indexOf('PETG')>=0?240:(xt.indexOf('ABS')>=0||xt.indexOf('ASA')>=0)?250:220,xbusy=busy();
+  h+='<div class="box"><div style="display:flex;align-items:center;gap:10px"><div style="flex:1"><div class="h" style="font-size:18px">External spool</div><div class="sub" style="margin-top:2px">Pull back: heats to '+xtemp+'°C and pulls the filament 100 mm back out of the extruder gears, no cut'+(xsoft?', slowly for TPU':'')+'. Then pull it out of the top by hand. Also for a cold pull.</div></div><button class="btn" data-act="extretract" data-temp="'+xtemp+'" data-soft="'+(xsoft?1:0)+'"'+(xbusy?' disabled':'')+'>Pull back</button></div></div>';}
  var f=S.plugin.filaments||[],sl=(b.slots||[]).filter(function(s){return s.slot<16||(s.slot===16&&s.material);});
  h+='<div class="box"><div class="h" style="font-size:18px">Match to Orca filaments</div><div class="sub" style="margin:2px 0 8px">Pick the filaments in Prepare. The slot for each colour can be sent with the print from the WarRig panel.</div><table><tr><th>Orca filament</th><th>Best BOX match</th><th>Status</th></tr>';
  f.forEach(function(x,i){var best=null;sl.forEach(function(s){if(s.state<1&&s.slot!==16)return;var st=String(s.type||s.material||'').toUpperCase(),sm=st&&String(x.type||'').toUpperCase()===st;var sc=(s.color||'').toUpperCase()===(x.color||'').toUpperCase();var score=(sm?2:0)+(sc?1:0);if(score&&(!best||score>best.score))best={s:s,score:score};});
@@ -1474,6 +1494,7 @@ document.addEventListener('click',function(e){var b=e.target.closest('button,[da
  if(a==='stock'){ask('Everything like stock?','Every WarRig print option on the printer goes back to how the stock printer does it.',function(){send({cmd:'all_stock'});},'Turn off');return;}
  if(a==='update_now'){ask('Update the WarRig plugin?','It downloads the new version from GitHub, checks it and keeps your settings. It starts the next time you open OrcaSlicer.',function(){send({cmd:'update_now'});},'Update');return;}
  if(a==='savehost'){send({cmd:'save_host',host:document.getElementById('host').value});return;}
+ if(a==='extretract'){var xt2=Number(b.getAttribute('data-temp')),xs2=Number(b.getAttribute('data-soft'));ask('Pull back the external spool?','The nozzle heats to '+xt2+'°C, then the filament is pulled 100 mm back out of the gears. Pull it out of the top by hand when the printer says so.',function(){send({cmd:'ext_retract',temp:xt2,soft:xs2});},'Pull back');return;}
  if(a==='paircode'){send({cmd:'pair_code',code:document.getElementById('acode').value,orca:1});return;}
  if(a==='savekey'){send({cmd:'save_key',key:document.getElementById('apikey').value});return;}
  if(a==='setup'){ask('Set up OrcaSlicer for WarRig','The printer profile gets WarRig\'s start G-code and the WR build plate. The process profile gets the WarRig step and object labels. Your own profiles are saved straight away; a built-in profile has to be saved as your own first.',function(){send({cmd:'setup'});},'Set up');return;}
@@ -1966,6 +1987,8 @@ class Runtime:
         c = {"warrig": bool(snap.get("warrig")) and bool(snap.get("api_ok")), "build": info.get("build"),
              "macros": snap.get("macros", 0), "features": info.get("features") or [],
              "fwretract": v.get("warrig_fwretract", 0), "t": int(time.time()),
+             # the nozzle on the printer (screen: Settings > Printer), tenths of a mm
+             "nozzle_d": int(_num((snap.get("conf") or {}).get("nozzle_d"), 0)),
              # for the external spool check when slicing (print macros 55)
              "box_slots": min(int(_num(v.get("box_count"), 0)) * 4, 16), "box_on": int(_num(v.get("enable_box"), 0)),
              "vt": {str(n): str(v.get("value_t%d" % n) or "") for n in range(16) if v.get("value_t%d" % n)}}
@@ -2100,6 +2123,10 @@ class Runtime:
             if cmd == "all_stock":
                 self._need(r).all_stock()
                 return self._done("Every print option is back to stock.")
+            if cmd == "ext_retract":
+                t = self._need(r).ext_retract(msg.get("temp", 220), bool(msg.get("soft")))
+                return self._done("Heating to %d°C, then the filament is pulled back out of the gears. Pull it out "
+                                  "of the top by hand when the printer says so." % t)
             if cmd == "skip_obj":
                 self._need(r).skip_object(msg.get("name"))
                 self._wake.set()
@@ -2257,6 +2284,9 @@ class Runtime:
                 if macros >= EXT_MACROS else ""
             if ext:
                 notes.append(ext)
+            noz = nozzle_note(ctx.config_value("nozzle_diameter"), cache.get("nozzle_d"))
+            if noz:
+                notes.append(noz)
             orca_fw = str(ctx.config_value("use_firmware_retraction") or "0").strip().startswith("1")
             if int(cache.get("fwretract") or 0) == 1 and not orca_fw:
                 notes.append("The printer uses firmware retraction but this Orca printer profile doesn't.")
@@ -2289,6 +2319,22 @@ class Runtime:
 
 
 START_EXT_RE = re.compile(r"^\s*PRINT_START\b[^\n]*\bEXTRUDER=(\d+)", re.M)
+
+
+def nozzle_note(orca_value, printer_tenths):
+    """The printer knows its nozzle (Settings > Printer, 0.2 / 0.4 / 0.6 / 0.8) and asks at Start print when a file
+    was sliced for another size - say so when slicing, so it's fixed before sending."""
+    d = int(_num(printer_tenths, 0))
+    if d not in (2, 4, 6, 8):
+        return ""
+    try:
+        o = float(str(orca_value or "").split(",")[0].strip())
+    except ValueError:
+        return ""
+    if o <= 0 or abs(o - d / 10.0) < 0.05:
+        return ""
+    return ("This file is sliced for a %.1f mm nozzle, but the printer has %.1f mm (Settings > Printer on the "
+            "printer). Pick the %.1f mm printer profile in Orca, or change the nozzle on the printer." % (o, d / 10.0, d / 10.0))
 
 
 def ext_spool_note(path, cache, smap):

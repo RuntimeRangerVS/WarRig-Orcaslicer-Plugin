@@ -4,10 +4,10 @@
 
 <p align="center">
   <a href="https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/RuntimeRangerVS/WarRig-Orcaslicer-Plugin?label=download&color=ff7a12"></a>
-  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.5.4-ff7a12">
+  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.5.6-ff7a12">
   <img alt="Printer" src="https://img.shields.io/badge/printer-QIDI%20Q2-ff7a12">
   <img alt="OrcaSlicer" src="https://img.shields.io/badge/OrcaSlicer-2.5%20or%20newer-555">
-  <img alt="WarRig" src="https://img.shields.io/badge/WarRig-V1.0-555">
+  <img alt="WarRig" src="https://img.shields.io/badge/WarRig-V1.3-555">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-555">
 </p>
 
@@ -32,7 +32,7 @@ left exactly as OrcaSlicer makes it.
 
 ## Contents
 
-- [What's new in 1.5.4](#whats-new-in-154)
+- [What's new in 1.5.6](#whats-new-in-156)
 - [Install](#install)
 - [Connect to your printer](#connect-to-your-printer)
 - [Set up OrcaSlicer](#set-up-orcaslicer)
@@ -48,8 +48,12 @@ left exactly as OrcaSlicer makes it.
 
 ---
 
-## What's new in 1.5.4
+## What's new in 1.5.6
 
+- **Nozzle check** - the printer knows its nozzle (Settings > Printer). When a file is sliced for another size,
+  OrcaSlicer says so when you slice. The Overview shows the printer's nozzle.
+- **Pull back the external spool** - Filament & BOX heats the nozzle and pulls the filament back out of the
+  gears, no cut (slowly for TPU), like the printer screen and WarRig Companion.
 - **Objects map and Skip** - while printing, the plate from above with each object numbered, like the printer
   screen. Each object has its own speed and a Skip button.
 - **External spool (EXT)** - shown next to the BOX slots with its filament, colour and grams left.
@@ -72,10 +76,10 @@ left exactly as OrcaSlicer makes it.
 
 ## Install
 
-Plugin 1.5.4 is made for the newest WarRig V1.0. You need a QIDI Q2 running WarRig V1.0,
+Plugin 1.5.6 is made for the newest WarRig. You need a QIDI Q2 running WarRig,
 OrcaSlicer 2.5 or newer, and the printer and PC on the same home network.
 
-1. Download **WarRig_OrcaPlugin.zip** (plugin 1.5.4) from the
+1. Download **WarRig_OrcaPlugin.zip** (plugin 1.5.6) from the
    [latest release](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest)
    (or [download/WarRig_OrcaPlugin.zip](download/WarRig_OrcaPlugin.zip)).
 2. In OrcaSlicer open **Plugins** > **Install local plugin** and pick the zip - or close OrcaSlicer and unzip it so
@@ -153,7 +157,7 @@ correction, timelapse, chamber pre-heat and the saved input shaper result.
 <td width="50%"><b>Air system</b> - Auto, Cooling, Heating and Off like Control > Air system on the screen, with every fan's live speed (board fan included), the polar cooler and the chamber.<br><img src="docs/images/air_system.png" alt="Air system"></td>
 </tr>
 <tr>
-<td><b>Filament & BOX</b> - the slots and the EXT spool with filament names and grams left, drying, which slot matches each Orca filament, spool weight and Spoolman.<br><img src="docs/images/filament_box.png" alt="Filament and BOX"></td>
+<td><b>Filament & BOX</b> - the slots and the EXT spool with filament names and grams left, pull back for the EXT spool, drying, which slot matches each Orca filament, spool weight and Spoolman.<br><img src="docs/images/filament_box.png" alt="Filament and BOX"></td>
 <td><b>Presets & night mode</b> - the four preheat presets and night mode, held to the printer's own limits.<br><img src="docs/images/presets_night.png" alt="Presets and night mode"></td>
 </tr>
 <tr>
@@ -195,6 +199,7 @@ OrcaSlicer then shows a notice:
 - what the print will use;
 - a warning when the file starts on a filament the BOX doesn't have (it prints from the external spool with the BOX
   off, so load it first or pick a BOX slot);
+- a file sliced for another nozzle size than the one on the printer;
 - firmware retraction on the printer but not in the Orca profile.
 
 When the print starts, the printer reports what it actually used and the plugin compares it: green when it matches,
