@@ -5,7 +5,7 @@
 # name = "WarRig"
 # description = "WarRig Firmware Mod for the QIDI Q2: the printer's WarRig options in a WarRig tab, a WarRig panel in Prepare, with this print's choices written into the G-code when you slice, and a read-back of what the printer used."
 # author = "RuntimeRangerVS"
-# version = "1.5.6"
+# version = "1.5.7"
 # ///
 """WarRig for OrcaSlicer.
 
@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PLUGIN_VERSION = "1.5.6"
+PLUGIN_VERSION = "1.5.7"
 LINK_APIS = (1, 2)               # WarRig Link contract versions this plugin knows
 CLIENT_NAME = "slicer"
 
@@ -237,6 +237,35 @@ class HttpError(LinkError):
 
 
 ACCESS_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # as on the printer screen: no I, O, 0 or 1
+
+
+def klipper_stop(msg):
+    """(WarRig V1.3.13) Klipper stopped: the same plain words as the printer screen - which part stopped, why, and
+    what to check. None for the person's own emergency stop. kind 1 = restart helps, 2 = switch off and on."""
+    lo = str(msg or "").split("\n")[0].lower()
+    box, thr = "mcu 'mcu_box" in lo, "mcu 'thr'" in lo
+    if "webhooks request" in lo or "m112" in lo or "emergency stop" in lo:
+        return None
+    if "unable to connect" in lo or "unable to open serial port" in lo:
+        return {"kind": 2, "title": "Board not found", "why": "The printer could not reach one of its boards.",
+                "todo": "Switch the printer off at the power switch, wait 10 seconds and switch it on again."}
+    if any(k in lo for k in ("missed scheduling", "exceed max_duration", "timer too close", "lost communication",
+                             "rescheduled timer")):
+        part = "filament box" if box else "toolhead board" if thr else "printer board"
+        return {"kind": 1,
+                "title": "Filament box stopped" if box else "Toolhead board stopped" if thr else "Printer board stopped",
+                "why": ("The %s lost its timing with the printer, so the printer stopped everything to be safe." % part)
+                if (box or thr) else "A printer board lost its timing with the printer, so the printer stopped everything to be safe.",
+                "todo": "Check the box cable is pushed in firmly, then restart." if box else
+                        "Check the toolhead cable, then restart." if thr else "Restart the printer."}
+    if "adc out of range" in lo:
+        return {"kind": 1, "title": "Temperature sensor problem",
+                "why": "A temperature reading went out of range, so the printer stopped to be safe.",
+                "todo": "Check the sensor plugs, then restart."}
+    if "not heating at expected rate" in lo:
+        return {"kind": 1, "title": "Heater problem", "why": "A heater did not warm up as expected, so the printer stopped to be safe.",
+                "todo": "Check the heater and sensor plugs, then restart."}
+    return {"kind": 1, "title": "Printer stopped", "why": "The printer stopped to be safe.", "todo": "Restart the printer."}
 
 
 def normalize_access_code(text):
@@ -852,6 +881,23 @@ class WarRig:
                 raise
         return t
 
+    def klippy(self):
+        """Klipper's own state from Moonraker: ("ready" | "shutdown" | "error" | "startup", message)."""
+        r = self.mr.get("/printer/info", timeout=2)
+        if not isinstance(r, dict):
+            return "", ""
+        return str(r.get("state") or ""), str(r.get("state_message") or "")
+
+    def firmware_restart(self):
+        """Restart after Klipper stopped (the screen's Restart button). Only when it isn't running a print."""
+        if self.info is not None and self.info.get("name") != "WarRig":
+            raise LinkError("This printer isn't running WarRig, so nothing was changed.")
+        st, _m = self.klippy()
+        if st == "ready":
+            raise LinkError("The printer is running, so it wasn't restarted.")
+        self.mr.post("/printer/firmware_restart", None, timeout=4)
+        return True
+
     def skip_object(self, name):
         """Stops printing one object for the rest of this print (screen: Skip an object). Can't be undone."""
         self._need_link()
@@ -1453,7 +1499,10 @@ function pSettings(){var pl=S.plugin,h=head('Plugin settings','');
  h+=row('Plugin updates',ud,ut,'');
  h+=row('Check for updates','Once a day, from the WarRig plugin\'s GitHub releases. Asks before installing.',sw(pl.updates,'data-plugin="updates" data-val="'+(pl.updates?0:1)+'"'),'');
  h+='</div></div><div class="cola"><div class="box" style="text-align:center"><svg width="64" height="64" viewBox="0 0 64 64"><path d="M32 3l25 14.5v29L32 61 7 46.5v-29z" fill="none" stroke="#FF7A1A" stroke-width="3.5" stroke-linejoin="round"/><text x="32" y="40" text-anchor="middle" font-family="Segoe UI,sans-serif" font-weight="800" font-style="italic" font-size="20" fill="#FF7A1A">WR</text></svg><div class="h" style="font-size:20px">WarRig for OrcaSlicer</div><div class="sub">Plugin '+esc(pl.version)+' · WarRig Link api 2<br>Needs OrcaSlicer 2.5 or newer</div></div><div class="box sub">Home network only. OrcaSlicer asks once to let the plugin reach your printer; after changing the address, restart OrcaSlicer.</div></div></div>';return h;}
-function pNotWarrig(){var p=P(),e=p.ok===false;
+function pStopped(p){var k=p.stop;
+ return '<div class="center"><div class="box" style="width:560px;padding:26px;display:flex;flex-direction:column;gap:12px;border-color:var(--warn)"><div class="h" style="font-size:28px;color:var(--warn)">'+esc(k.title)+'</div><div style="font-weight:600">'+esc(k.why)+'</div><div style="color:var(--t2)">'+esc(k.todo)+(k.kind===1?' If it happens again, save a diagnostic log on the printer.':'')+' A print that was running can be resumed on the printer screen after the restart.</div><div class="sub">Printer message: '+esc(k.msg||'-')+'</div>'+
+ '<div style="display:flex;gap:8px">'+(k.kind===1?'<button class="btn p" data-act="fwrestart">Restart the printer</button>':'')+'<button class="btn" data-act="poll">Check again</button></div></div></div>';}
+function pNotWarrig(){var p=P(),e=p.ok===false;if(e&&p.stop)return pStopped(p);
  return '<div class="center"><div class="box" style="width:540px;padding:26px;display:flex;flex-direction:column;gap:12px"><div class="h" style="font-size:28px">'+(S.plugin.host?(e?'Can\'t reach the printer':p.stock_screen?'The printer is on the stock screen':'This printer isn\'t running WarRig'):'Welcome to WarRig')+'</div><div style="color:var(--t2)">'+(S.plugin.host?(e?esc(p.error||'')+' WarRig options are locked and your G-code is left as Orca makes it.':(p.stock_screen?'WarRig is switched off on the printer, so WarRig options are locked and your G-code is sent exactly as OrcaSlicer makes it. Switch WarRig back on at the printer to unlock them (it can take up to 3 minutes to show here).':'WarRig options stay locked, and your G-code is sent exactly as OrcaSlicer makes it.')):'Type your printer\'s address (on the printer: Settings &gt; Network) and press Save, then restart OrcaSlicer once. Or add it in OrcaSlicer (Wi-Fi icon next to the printer, Octo/Klipper) and restart: the plugin finds it there.')+'</div>'+
  (S.plugin.host?'<div class="chk">'+(e?'✗':'✓')+' Printer at '+esc(S.plugin.host_text)+'</div><div class="chk">'+(e?'–':'✓')+' Moonraker answering</div><div class="chk">'+(e?'–':'✗')+(p.stock_screen?' WarRig screen running (stock screen is on)':' WarRig on the printer')+'</div>':'')+
  '<div style="display:flex;gap:8px;flex-wrap:wrap"><input class="tx" id="host" value="'+esc(S.plugin.host_text||'')+'" placeholder="192.168.0.66 or warrig://link…"><button class="btn" data-act="orcahost">Use Orca\'s</button><button class="btn p" data-act="savehost">Save</button><button class="btn" data-act="poll">Check again</button></div>'+(S.plugin.restart?'<div class="pill warn">Restart OrcaSlicer once so the plugin may reach this address.</div>':'')+(p.auth?'<div style="color:var(--t2)">Access code (printer: Settings &gt; Network)</div>'+codeBox():'')+'</div></div>';}
@@ -1466,7 +1515,7 @@ function render0(){var p=P(),m=document.getElementById('main');
  var sy=document.getElementById('sync'),ss=document.getElementById('syncsub');
  if(!S.plugin.host){sy.textContent='No printer yet';ss.textContent='';}
  else if(p.ok===false&&p.error==='Not checked yet.'){sy.innerHTML='<span style="color:var(--dim)">Connecting…</span>';ss.textContent='';}
- else if(p.ok===false){sy.innerHTML='<span style="color:var(--warn)">Printer offline</span>';ss.textContent=p.error||'';}
+ else if(p.ok===false){sy.innerHTML='<span style="color:var(--warn)">'+(p.stop?'Printer stopped':'Printer offline')+'</span>';ss.textContent=p.error||'';}
  else if(!p.warrig){sy.innerHTML='<span style="color:var(--warn)">'+(p.stock_screen?'Stock screen':'Not on WarRig')+'</span>';ss.textContent='Options locked';}
  else{sy.innerHTML='<span style="color:var(--ok)">Synced</span>';ss.textContent='WarRig '+esc((p.info||{}).version||'V1.0')+' · '+new Date().toLocaleTimeString();}
  var locked=!p.warrig||!p.api_ok;
@@ -1494,6 +1543,7 @@ document.addEventListener('click',function(e){var b=e.target.closest('button,[da
  if(a==='stock'){ask('Everything like stock?','Every WarRig print option on the printer goes back to how the stock printer does it.',function(){send({cmd:'all_stock'});},'Turn off');return;}
  if(a==='update_now'){ask('Update the WarRig plugin?','It downloads the new version from GitHub, checks it and keeps your settings. It starts the next time you open OrcaSlicer.',function(){send({cmd:'update_now'});},'Update');return;}
  if(a==='savehost'){send({cmd:'save_host',host:document.getElementById('host').value});return;}
+ if(a==='fwrestart'){ask('Restart the printer?','Klipper starts again (about a minute). Nothing is printed; Resume is offered on the printer screen when a print was running.',function(){send({cmd:'fw_restart'});},'Restart');return;}
  if(a==='extretract'){var xt2=Number(b.getAttribute('data-temp')),xs2=Number(b.getAttribute('data-soft'));ask('Pull back the external spool?','The nozzle heats to '+xt2+'°C, then the filament is pulled 100 mm back out of the gears. Pull it out of the top by hand when the printer says so.',function(){send({cmd:'ext_retract',temp:xt2,soft:xs2});},'Pull back');return;}
  if(a==='paircode'){send({cmd:'pair_code',code:document.getElementById('acode').value,orca:1});return;}
  if(a==='savekey'){send({cmd:'save_key',key:document.getElementById('apikey').value});return;}
@@ -1564,6 +1614,7 @@ window.addEventListener("error",function(ev){jserr(ev.error||ev.message);});
 function render(){try{render0();}catch(e){jserr(e);}}
 function render0(){var b=document.getElementById('body'),w=document.getElementById('who');if(!S)return;var p=S.printer||{},pl=S.plugin||{};
  if(!pl.host){w.textContent='No printer yet';b.innerHTML='<div class="lock">Add your printer in the WarRig tab &gt; Plugin settings.</div>';return;}
+ if(p.ok===false&&p.stop){w.innerHTML='<span style="color:var(--warn)">'+esc(p.stop.title)+'</span>';b.innerHTML='<div class="lock">'+esc(p.stop.why)+' '+esc(p.stop.todo)+' Restart it from the WarRig tab or on the printer.</div>';return;}
  if(p.ok===false&&p.auth){w.innerHTML='<span style="color:var(--warn)">Access code needed</span>';b.innerHTML='<div class="lock">'+esc(p.error||'')+' WarRig tab &gt; Plugin settings &gt; Access code.</div>';return;}
  if(p.ok===false){w.innerHTML='<span style="color:var(--warn)">Printer offline</span>';}
  else if(!p.warrig&&p.stock_screen){w.innerHTML='<span style="color:var(--warn)">Stock screen</span>';b.innerHTML='<div class="lock">The printer is on the stock screen, so WarRig options are locked. Your G-code is left exactly as OrcaSlicer makes it.</div>';return;}
@@ -1878,6 +1929,17 @@ class Runtime:
                     snap = {"ok": False, "error": str(e), "auth": True}
                 except LinkError as e:
                     snap = {"ok": False, "error": str(e)}
+                    try:                           # Moonraker answers but Klipper stopped: say why, like the screen
+                        kst, kmsg = r.klippy()
+                        if kst in ("shutdown", "error"):
+                            stop = klipper_stop(kmsg) if kst == "shutdown" or "unable to" in kmsg.lower() else None
+                            if stop:
+                                stop["msg"] = kmsg.split("\n")[0][:200]
+                                snap = {"ok": False, "error": stop["title"], "stop": stop}
+                            else:
+                                snap = {"ok": False, "error": "Klipper isn't ready: %s" % kmsg.split("\n")[0][:160]}
+                    except LinkError:
+                        pass
                 except Exception as e:             # never leave the page on "Not checked yet"
                     import traceback
                     dlog("read failed: " + traceback.format_exc())
@@ -2123,6 +2185,12 @@ class Runtime:
             if cmd == "all_stock":
                 self._need(r).all_stock()
                 return self._done("Every print option is back to stock.")
+            if cmd == "fw_restart":
+                if r is None:
+                    raise LinkError("Add the printer address first.")
+                r.firmware_restart()
+                self._wake.set()
+                return self._done("Restarting the printer. It takes about a minute.")
             if cmd == "ext_retract":
                 t = self._need(r).ext_retract(msg.get("temp", 220), bool(msg.get("soft")))
                 return self._done("Heating to %d°C, then the filament is pulled back out of the gears. Pull it out "
