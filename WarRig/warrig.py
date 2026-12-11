@@ -5,7 +5,7 @@
 # name = "WarRig"
 # description = "WarRig Firmware Mod for the QIDI Q2: the printer's WarRig options in a WarRig tab, a WarRig panel in Prepare, with this print's choices written into the G-code when you slice, and a read-back of what the printer used."
 # author = "RuntimeRangerVS"
-# version = "1.5.7"
+# version = "1.5.9"
 # ///
 """WarRig for OrcaSlicer.
 
@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PLUGIN_VERSION = "1.5.7"
+PLUGIN_VERSION = "1.5.9"
 LINK_APIS = (1, 2)               # WarRig Link contract versions this plugin knows
 CLIENT_NAME = "slicer"
 
@@ -221,7 +221,9 @@ ONE_PRINT_KEYS = {
     "ztilt":  (0, 1),   # 1 level the gantry, 0 skip
     "reload": (0, 1),   # 1 reload, 0 keep what is in the head
     "after":  (1, 2),   # 1 leave in the head, 2 back to the tube
+    "polar":  (0, 1),   # 1 polar cooler on, 0 off (POLAR= on the PRINT_START line, print macros 63)
 }
+POLAR_MACROS = 63
 
 
 class LinkError(Exception):
@@ -484,6 +486,7 @@ class WarRig:
         # what is in the head and how many BOX slots there are (for the external spool, EXT)
         out["vars"]["last_load_slot"] = str(self.vars.get("last_load_slot") or "")
         out["vars"]["box_count"] = int(_num(self.vars.get("box_count"), 0))
+        out["vars"]["enable_polar_cooler"] = int(_num(self.vars.get("enable_polar_cooler"), 0))
         for i in range(SPOOL_SLOTS):         # grams left per slot (shown read-only, like the app)
             g = self.vars.get("warrig_spool_g%d" % i)
             if g is not None and _num(g, -1) >= 0:
@@ -781,7 +784,7 @@ class WarRig:
             raise LinkError("This WarRig is too old for options sent with a print.")
         rec = {"id": uuid.uuid4().hex[:10], "by": CLIENT_NAME, "expires": int(time.time()) + int(expires_in)}
         for k, v in (opts or {}).items():
-            if k not in ONE_PRINT_KEYS or v is None:
+            if k not in ONE_PRINT_KEYS or k == "polar" or v is None:
                 continue
             v = _num(v, -1)
             if v not in ONE_PRINT_KEYS[k]:
@@ -979,6 +982,7 @@ ONCE_BEGIN = "; WarRig: this print's choices (WarRig plugin for OrcaSlicer)"
 ONCE_END = "; WarRig: end of this print's choices"
 ONCE_BLOCK_RE = re.compile(r"^; WarRig: this print's choices[^\n]*\n(?:.*\n)*?; WarRig: end of this print's choices[^\n]*\n", re.M)
 START_RE = re.compile(r"^PRINT_START\b", re.M)
+START_LINE_RE = re.compile(r"^(PRINT_START\b[^\r\n;]*)", re.M)
 ONCE_MACROS = 14
 ONCE_AFTER_MACROS = 23
 MAP_MACROS = 50           # print macros 50: Orca filament N = slot N unless picked; a pick sets warrig_once_map
@@ -1026,22 +1030,41 @@ def map_lines(smap):
     return out
 
 
+def apply_polar(gcode_text, one, macros):
+    """Polar cooler for this print: POLAR=1/0 on the PRINT_START line (none = the printer's setting).
+    Returns (text, written line or None)."""
+    m = START_LINE_RE.search(gcode_text)
+    if not m:
+        return gcode_text, None
+    body = m.group(1).rstrip()
+    trail = m.group(1)[len(body):]          # keeps the space before a comment
+    line = re.sub(r"\s+POLAR=\S+", "", body)
+    v = _num((one or {}).get("polar"), -1)
+    tag = None
+    if macros >= POLAR_MACROS and v in ONE_PRINT_KEYS["polar"]:
+        line += " POLAR=%d" % v
+        tag = "POLAR=%d" % v
+    return gcode_text[:m.start(1)] + line + trail + gcode_text[m.end(1):], tag
+
+
 def apply_once(gcode_text, one, macros, soft=False, smap=None):
     """Puts this print's choices before PRINT_START (replacing an older block). Returns (text, found, written)."""
     text = ONCE_BLOCK_RE.sub("", gcode_text)
     m = START_RE.search(text)
     if not m:
         return text, False, []
+    text, polar = apply_polar(text, one, macros)
+    m = START_RE.search(text)
     lines = once_lines(one, macros) if macros >= ONCE_MACROS else []
     if soft and macros >= 40:          # print macros 40: soft filament slows down (Print options > Soft filament speed)
         lines = lines + ["SAVE_VARIABLE VARIABLE=warrig_once_soft VALUE=1"]
     if macros >= MAP_MACROS:
         lines = lines + map_lines(smap)
     if not lines:
-        return text, True, []
+        return text, True, [polar] if polar else []
     nl = "\r\n" if "\r\n" in text[:4000] else "\n"
     block = nl.join([ONCE_BEGIN] + lines + [ONCE_END]) + nl
-    return text[:m.start()] + block + text[m.start():], True, lines
+    return text[:m.start()] + block + text[m.start():], True, lines + ([polar] if polar else [])
 
 
 def patch_file(path, near, one=None, macros=0, smap=None):
@@ -1159,7 +1182,7 @@ DEFAULT_STATE = {
     "host": "",                 # http://ip:7125
     "api_key": "",
     "prime_near": 1,            # in the file
-    "one": {"mesh": None, "ztilt": None, "reload": None, "after": None},   # None = printer setting
+    "one": {"mesh": None, "ztilt": None, "reload": None, "after": None, "polar": None},   # None = printer setting
     "slot_map": {},             # tool -> slot, this print only
     "texture": 1,
     "notices": 1,
@@ -1630,6 +1653,7 @@ function render0(){var b=document.getElementById('body'),w=document.getElementBy
  h+='<div class="kv2"><span>Z tilt</span><b>'+pick('ztilt',{1:'Level',0:'Skip'},Number(v.warrig_skip_ztilt)?'Skip':'Level')+'</b></div>';
  h+='<div class="kv2"><span>Filament</span><b>'+pick('reload',{1:'Reload',0:'Keep filament loaded'},Number(v.warrig_keep_load)?'Keep filament loaded':'Reload')+'</b></div>';
  h+='<div class="kv2"><span>After the print</span><b>'+pick('after',{1:'Leave in head',2:'Back to tube'},Number(v.warrig_after)===1?'Leave in head':'Back to tube')+'</b></div>';
+ if(Number(p.macros||0)>=63)h+='<div class="kv2"><span>Polar cooler</span><b>'+pick('polar',{1:'On',0:'Off'},Number(v.enable_polar_cooler)?'On':'Off')+'</b></div>';
  h+='<div class="kv2"><span>Build plate</span><b>'+(pp!=='auto'?esc(PN[pp]||pp)+SC:esc(pl.bed_type||'As picked in Orca')+OR)+'</b></div>';
  h+='<div class="kv2"><span>Prime line</span><b>Stock front lines'+PR+'</b></div>';
  h+='<div class="d" style="margin-top:6px">FILE choices are written into the G-code when you slice, so they go with the file, even by USB. Keep only works when the head still holds the same slot.</div></div>';
@@ -1640,6 +1664,7 @@ function render0(){var b=document.getElementById('body'),w=document.getElementBy
  h+='<div class="r"><div>Z tilt'+TT+'</div>'+seg('ztilt',[['','Printer'],[1,'Level'],[0,'Skip']],one.ztilt===null||one.ztilt===undefined?'':one.ztilt)+'</div>';
  h+='<div class="r"><div>Reload filament'+TT+'</div>'+seg('reload',[['','Printer'],[1,'Reload'],[0,'Keep']],one.reload===null||one.reload===undefined?'':one.reload)+'</div>';
  h+='<div class="r"><div>After the print'+TT+'</div>'+seg('after',[['','Printer'],[1,'Leave in head'],[2,'Back to tube']],one.after===null||one.after===undefined?'':one.after)+'</div>';
+ if(Number(p.macros||0)>=63)h+='<div class="r"><div>Polar cooler'+TT+'</div>'+seg('polar',[['','Printer'],[1,'On'],[0,'Off']],one.polar===null||one.polar===undefined?'':one.polar)+'</div>';
  var sl=((p.box||{}).slots||[]).filter(function(s){return s.slot<16&&s.state>=1;}),f=pl.filaments||[],map=pl.slot_map||{};
  if(sl.length&&f.length){h+='<div class="r"><div>Colour → BOX slot'+TT+'</div>';
   f.forEach(function(x,i){var cur=map[String(i)];h+='<div class="rt"><span><span class="dot" style="background:'+esc(x.color)+'"></span>'+(i+1)+' · '+esc(x.name)+'</span><select data-tool="'+i+'"><option value="">'+(Number(p.macros||0)>=55&&i>=Math.min(16,Number((p.vars||{}).box_count||0)*4)?'External spool (EXT)':Number(p.macros||0)>=50?'Same number (S'+(i+1)+')':'Printer')+'</option>'+sl.map(function(s){return '<option value="'+s.slot+'"'+(String(cur)===String(s.slot)?' selected':'')+'>S'+(s.slot+1)+' · '+esc(s.name||s.material)+(v['warrig_spool_g'+s.slot]!=null&&Number(v.warrig_spool_track)!==0?' · '+Math.round(Number(v['warrig_spool_g'+s.slot]))+' g':'')+'</option>';}).join('')+'</select></div>';});

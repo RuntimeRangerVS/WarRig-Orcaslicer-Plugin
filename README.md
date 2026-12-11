@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/RuntimeRangerVS/WarRig-Orcaslicer-Plugin?label=download&color=ff7a12"></a>
-  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.5.7-ff7a12">
+  <img alt="Plugin" src="https://img.shields.io/badge/plugin-1.5.9-ff7a12">
   <img alt="Printer" src="https://img.shields.io/badge/printer-QIDI%20Q2-ff7a12">
   <img alt="OrcaSlicer" src="https://img.shields.io/badge/OrcaSlicer-2.5%20or%20newer-555">
   <img alt="WarRig" src="https://img.shields.io/badge/WarRig-V1.3-555">
@@ -32,7 +32,7 @@ left exactly as OrcaSlicer makes it.
 
 ## Contents
 
-- [What's new in 1.5.7](#whats-new-in-157)
+- [What's new in 1.5.9](#whats-new-in-159)
 - [Install](#install)
 - [Connect to your printer](#connect-to-your-printer)
 - [Set up OrcaSlicer](#set-up-orcaslicer)
@@ -48,22 +48,20 @@ left exactly as OrcaSlicer makes it.
 
 ---
 
-## What's new in 1.5.7
+## What's new in 1.5.9
 
-- **Printer stopped, in plain words** - when the printer stops itself, the WarRig tab says which part stopped (the
-  filament box, toolhead board or a printer board, a temperature sensor or a heater), why, and what to check - the
-  same words as the printer screen - with a **Restart the printer** button.
-- Matches the newest WarRig: the box heater goes off during the print start and back on after, handled on the
-  printer.
+- **Polar cooler for this print** - the WarRig panel in Prepare has Polar cooler: Printer / On / Off. On or Off goes
+  into the file for that print only; Printer keeps the printer's own setting, which the panel now shows. Needs the
+  newest WarRig.
 
 ---
 
 ## Install
 
-Plugin 1.5.7 is made for the newest WarRig. You need a QIDI Q2 running WarRig,
+Plugin 1.5.9 is made for the newest WarRig. You need a QIDI Q2 running WarRig,
 OrcaSlicer 2.5 or newer, and the printer and PC on the same home network.
 
-1. Download **WarRig_OrcaPlugin.zip** (plugin 1.5.7) from the
+1. Download **WarRig_OrcaPlugin.zip** (plugin 1.5.9) from the
    [latest release](https://github.com/RuntimeRangerVS/WarRig-Orcaslicer-Plugin/releases/latest)
    (or [download/WarRig_OrcaPlugin.zip](download/WarRig_OrcaPlugin.zip)).
 2. In OrcaSlicer open **Plugins** > **Install local plugin** and pick the zip - or close OrcaSlicer and unzip it so
@@ -166,6 +164,7 @@ plugin panels in Prepare and Preview. It sits beside the 3D view and follows the
 - **Z tilt** - printer setting, level, or skip.
 - **Reload filament** - printer setting, reload, or keep what is in the head.
 - **After the print** - printer setting, leave in the head, or back to the tube.
+- **Polar cooler** - printer setting, on, or off.
 - **Colour → BOX slot** - same number (filament 1 from S1, 2 from S2...), a slot you pick, or the external spool for a
   filament past the BOX's slots.
 
